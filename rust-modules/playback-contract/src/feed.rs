@@ -170,11 +170,22 @@ pub struct OpenStream {
     pub audio_codec: String,
     pub pcm_is_lossy: bool,
     pub audio_channels: i64,
+    /// FORK (RichiL10): the route put this track on the AC3 encode lane (`plx_play_feed`'s
+    /// `ff::enc`): at 1x the Load declares AC3 5.1 48 kHz and the demuxer encodes it in-app.
+    pub encode_lane: Option<EncSpec>,
     pub feed_payload: PayloadFacts,
     pub payload_options: PayloadOptions,
     pub original_dv: OriginalDvFacts,
     pub hls_abr: Option<Box<dyn AdaptiveSession>>,
     pub auto_original: Option<Box<dyn OriginalSession>>,
+}
+
+/// FORK (RichiL10): what the route decided for a track on the AC3 encode lane (multichannel
+/// FLAC/PCM, TrueHD/MLP at 48 kHz): the source's channel count as PMS reported it. The lane folds
+/// whatever the decoder actually returns to 5.1(side); this is what the Load was planned from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncSpec {
+    pub channels: u32,
 }
 
 /// A local validation sample the feed loops over instead of a stream.

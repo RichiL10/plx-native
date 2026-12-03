@@ -1920,6 +1920,14 @@ pub fn audio_declaration(codec: &str, pcm: bool) -> Option<(&'static str, u8)> {
     crate::audio_payload_codec(codec)
 }
 
+/// FORK (RichiL10): the codec the Load is declared from, given the route's AC3 encode-lane decision
+/// (`PhysicalOpen::encode_lane`). An encode-lane track is declared exactly as a native AC3 track,
+/// whatever its source codec, and never as app-decoded PCM; every other track as upstream declares
+/// it. PURE.
+pub fn load_audio_codec(codec: &str, lane: Option<plx_playback_contract::feed::EncSpec>) -> &str {
+    if lane.is_some() { "ac3" } else { codec }
+}
+
 
 /// What a Load declares for its audio, and the plan for the sink lead that follows from it: ONE
 /// value, so the payload's `"audio"` name and the Engine's lead cannot disagree. PURE.
@@ -2054,6 +2062,9 @@ pub fn prepare_native_open(
     // dev A/B: /tmp/plxnative-noaudio feeds video only (needAudio:false + skip es=2) to isolate
     // whether the audio ES (E-AC3/Atmos) is what stalls the sink on 4K HEVC.
     crate::set_feed_audio(!no_audio);
+    // FORK (RichiL10): no encode-lane declaration survives from an earlier Load; the A/V arm below
+    // sets it.
+    crate::ff::enc::declare(None);
     let stream_payload;
     // Every arm below assigns this — the static payloads through `static_envelope`, the streamed
     // one through `sink_envelope_now` — so a new arm that forgets it fails to compile.
@@ -2115,9 +2126,14 @@ pub fn prepare_native_open(
             // wrong string leaves the audio ES unconfigured, and with audioSync the video
             // sink slaves to the dead audio clock and stalls (verified: video-only plays).
             let codec = &open.audio_codec;
+            // FORK (RichiL10): the fork lane decides first, at 1x: an encode-lane track (FLAC/PCM
+            // with more channels than the PCM path takes, TrueHD/MLP) is declared as the AC3 it
+            // becomes, and never as app-decoded PCM. At another speed the speed decoder takes every
+            // codec, as upstream has it, and no lane is armed.
+            let lane = open.encode_lane.filter(|_| session_rate == crate::shared::RATE_NORMAL);
             // App-decoded audio: the Load must state the PCM shape, and the demuxer must produce
             // exactly that. Missing facts refuse the Load — a guessed rate plays at the wrong pitch.
-            let pcm = match crate::app_pcm_for_rate(session_rate, open.feed_payload.pcm.clone()) {
+            let pcm = match lane.is_none().then(|| crate::app_pcm_for_rate(session_rate, open.feed_payload.pcm.clone())).flatten() {
                 Some(Ok(f)) => Some(f),
                 Some(Err(why)) => {
                     plx_base::eventlog::log(&format!("start_bufferfeed: PCM audio refused — {why}"));
@@ -2130,7 +2146,8 @@ pub fn prepare_native_open(
             // on an output the default was not filmed on.
             let lead_override = plx_base::devtrig::read("pcmavoffset");
             let Some(audio) = load_audio(
-                &codec, session_rate, pcm.is_some(), lead_override.as_deref(), plx_platform::devcaps::audio_stack(),
+                load_audio_codec(codec, lane), session_rate, pcm.is_some(), lead_override.as_deref(),
+                plx_platform::devcaps::audio_stack(),
             ) else {
                 plx_base::eventlog::log(&format!("start_bufferfeed: unsupported audio codec {codec:?}; refusing incorrect Load declaration"));
                 shared.fail_demux_latch(hooks.load_refusal_latch);
@@ -2145,6 +2162,12 @@ pub fn prepare_native_open(
             if let Some(f) = pcm {
                 plx_base::eventlog::log(&crate::pcm_decode_line(&codec, &f));
             }
+            if let Some(spec) = lane {
+                plx_base::eventlog::log(&format!(
+                    "start_bufferfeed: {codec} {}ch -> AC3 5.1 encode lane (declared AC3)", spec.channels
+                ));
+            }
+            crate::ff::enc::declare(lane);
             shared.dg_load_a.store(audio.diagnostic, Ordering::Relaxed);
             // App-decoded audio (`pcm`) and a speed session (`ff::SpeedDecoder`) both declare PCM;
             // `load_audio` has already put that into the declared name and the lead plan with it.

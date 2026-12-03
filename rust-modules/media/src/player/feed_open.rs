@@ -134,6 +134,8 @@ impl FeedOpenRequest {
                 audio_codec,
                 pcm_is_lossy: route::stream_pcm_is_lossy(ps),
                 audio_channels,
+                // FORK (RichiL10): the route's AC3 encode-lane decision; the Feed declares it at 1x.
+                encode_lane: route::stream_audio_lane(ps).map(|lane| lane.enc_spec()),
                 feed_payload,
                 payload_options,
                 original_dv,

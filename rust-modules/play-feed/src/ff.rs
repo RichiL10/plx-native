@@ -694,6 +694,11 @@ pub mod acquisition;
 pub mod subs;
 #[path = "ff_native_audio.rs"]
 pub mod native_audio;
+// FORK (RichiL10): the AC3 encode lane (FLAC/PCM above the PCM path, TrueHD/MLP: decoded,
+// folded to 5.1 and encoded to AC3 640 kbps in-app).
+#[path = "ff_enc.rs"]
+pub(crate) mod enc;
+use enc::EncLane;
 use plx_playback_contract::subtitle as subside;
 use subs::SubTracks;
 use acquisition::{AcquisitionRuntime, Phase, SegmentAcquisition};
@@ -6313,6 +6318,24 @@ pub fn demux(
                 if dts_audio {
                     session.media().record("ff: DTS core extraction on (DTS-HD extensions discarded)");
                 }
+                // FORK (RichiL10): the track the Load declared as encode-lane AC3 (multichannel
+                // FLAC/PCM, TrueHD/MLP) goes through the AC3 encode lane (`ff_enc.rs`), never
+                // through the app decode below.
+                let mut enc_lane: Option<EncLane> = None;
+                if ai >= 0 {
+                    if let Some(spec) = enc::declared() {
+                        match EncLane::open(stream_codecpar(*streams.add(ai as usize)), spec) {
+                            Ok(lane) => enc_lane = Some(lane),
+                            Err(why) => {
+                                session.media().record(&format!("ff: encode lane refused: {why}; refusing audio feed"));
+                                session.media().publish(DemuxEffect::Failed);
+                                avformat_close_input(&mut fmt);
+                                free_avio(avio);
+                                break;
+                            }
+                        }
+                    }
+                }
                 // Playback speed: this session's Load declared PCM, so the audio must be decoded,
                 // stretched and fed as PCM. A stream with no bundled decoder cannot honour it — the
                 // engine refused the speed at Load (`player::session_rate`), so this is a guard.
@@ -6322,7 +6345,7 @@ pub fn demux(
                 // panel plays the wrong pitch. Not at a speed: that session's Load declares the
                 // speed decoder's own PCM (`engine::app_pcm_for_rate`), `SpeedDecoder` below decodes
                 // it too, and the two must never both decode one stream.
-                let app_decoded = if ai >= 0 {
+                let app_decoded = if ai >= 0 && enc_lane.is_none() {
                     let name = std::ffi::CStr::from_ptr(avcodec_get_name(
                         (*stream_codecpar(*streams.add(ai as usize))).codec_id
                     )).to_string_lossy();
@@ -6754,6 +6777,11 @@ pub fn demux(
                         if let Some(batch) = pcm_batch.as_mut() {
                             batch.clear();
                         }
+                        // FORK (RichiL10): no encode-lane decoder, FIFO or encoder state may
+                        // survive the discontinuity.
+                        if let Some(lane) = enc_lane.as_mut() {
+                            lane.flush();
+                        }
                         session.media().publish(DemuxEffect::FirstAudioPts(i64::MIN));
                     }
                     let r = av_read_frame(fmt, pkt);
@@ -6943,6 +6971,20 @@ pub fn demux(
                             for (au_pts, pcm) in dec.decode(pkt, pts) {
                                 rv = crate::aq::aq_push_gated(
                                     aqa_p, pcm.as_ptr(), pcm.len() as c_int, au_pts, 1, 2, gate,
+                                    || state.drain_wire(),
+                                );
+                                if rv != 0 {
+                                    break;
+                                }
+                            }
+                            rv
+                        } else if let Some(lane) = enc_lane.as_mut() {
+                            // FORK (RichiL10): zero or more AC3 frames, each with its own pts,
+                            // through the same audio gate as every other lane (#874).
+                            let mut rv = 0;
+                            for (at, ac3) in lane.convert(pkt, pts_ns_opt(pkt, ast)) {
+                                rv = crate::aq::aq_push_gated(
+                                    aqa_p, ac3.as_ptr(), ac3.len() as c_int, *at, 1, 2, gate,
                                     || state.drain_wire(),
                                 );
                                 if rv != 0 {

@@ -344,15 +344,11 @@ fn encode_lane_for(knob: Option<&str>) -> bool {
     knob != Some("off")
 }
 
-/// FORK (RichiL10), package 14: **the AC3 encode lane is not in this build.** Its demux half
-/// (`ff_enc.rs`) was written against 0.9's `plx_media::ff`, which 0.10 split into
-/// `plx_play_feed` and `plx_media_codecs`; the household TV's sound output is analog, where an AC3
-/// encode gains nothing over the PCM upstream's own app decode now feeds (FLAC, ALAC, LPCM,
-/// TrueHD). So the lane is always off here (build 3's behaviour: those tracks go to upstream's
-/// paths or the server), whatever the `encode` knob says, and no route ever plans it.
+/// FORK (RichiL10): is the AC3 encode lane (`plx_play_feed`'s `ff::enc`) on? The household TV's
+/// sound output is optical, where multichannel PCM cannot pass: a multichannel FLAC/PCM or TrueHD
+/// track leaves the TV as the AC3 5.1 the app encodes. Knob `encode` (`ac3`, the default, or `off`).
 pub fn encode_lane_on() -> bool {
-    let _ = encode_lane_for(plx_base::forkknobs::get("encode").as_deref());
-    false
+    encode_lane_for(plx_base::forkknobs::get("encode").as_deref())
 }
 
 const CAPS_TABLE: &str = "/etc/umediaserver/device_codec_capability_config.json";

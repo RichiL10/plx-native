@@ -7342,6 +7342,25 @@ pub fn stream_immersive(ps: &PlaybackSession) -> bool {
     // source flag exists, so neither diagnostics nor Load may repeat that source-only claim.
     s.stream_acodec.eq_ignore_ascii_case("eac3") && s.stream_immersive
 }
+/// FORK (RichiL10): the fork's audio-lane declaration (the AC3 encode lane) for the installed
+/// route's OUTPUT audio codec, from the carried track's facts (its own, else as PMS reported them
+/// in `metadata::audio_facts`), on the attempt's caps. `None` for every codec the pipeline or
+/// upstream's PCM path decodes, and while the attempt decodes the track lossily in the app (the
+/// recovery ladder put the codec in force, or Force Direct Play has no native path for it): that
+/// decision is the route's own and the Load declares its stereo PCM.
+pub fn stream_audio_lane(ps: &PlaybackSession) -> Option<crate::player::engine::AudioLaneInfo> {
+    if stream_pcm_is_lossy(ps) {
+        return None;
+    }
+    let carried = carried_audio_of_stream(ps)?;
+    let facts = plx_data::metadata::audio_facts(carried.sid).unwrap_or_default();
+    let channels = if carried.channels > 0 { carried.channels } else { facts.channels };
+    let rate = if carried.sample_rate > 0 { carried.sample_rate } else { facts.rate };
+    crate::player::engine::AudioLaneInfo::for_track_with(
+        &ps.attempt_caps(), plx_platform::devcaps::encode_lane_on(), &ps.stream_acodec, rate, channels,
+    )
+}
+
 /// The PCM a Load must declare for audio the app decodes itself
 /// (`devcaps::PCM_AUDIO_CODECS` — FLAC, ALAC, LPCM — and the lossy entries when the attempt's
 /// capability value decodes the track in the app,

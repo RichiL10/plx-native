@@ -42,6 +42,9 @@ serde = { version = "1", default-features = false, features = ["derive", "alloc"
 # So `cargo test -p plx_play_feed` alone builds (the layer crates' rule): the tests share
 # `plx_base::testlock`, which the unit suite otherwise gets from its sibling packages' features.
 plx_base = { path = "../base", features = ["test-support"] }
+# FORK (RichiL10): the AC3 encode lane's FFmpeg round trips (`ff_enc.rs`, `make check-ffmpeg`) bind
+# the staged host FFmpeg through `plx_media_codecs::host_test_support`.
+plx_media_codecs = { path = "../media-codecs", features = ["test-support"] }
 
 [lints]
 workspace = true

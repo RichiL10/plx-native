@@ -92,6 +92,46 @@ pub const fn feed_leads_ms() -> (i64, i64) {
     )
 }
 
+/// FORK (RichiL10): the fork's own audio lane, decided by the route and declared by the Feed beside
+/// `codec.audio`. Stereo FLAC, ALAC and LPCM and Opus are upstream's paths (`ff_pcm`, `with_pcm_info`,
+/// `with_opus_info`); what the fork keeps is the AC3 encode lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioLaneInfo {
+    /// FLAC/PCM with more channels than the PCM path takes, or TrueHD/MLP, encoded in-app to AC3 5.1
+    /// 48 kHz (`plx_play_feed`'s `ff::enc`): declared exactly as a native AC3 5.1 track,
+    /// `codec.audio = "AC3"` and no info node.
+    Ac3Encode(plx_playback_contract::feed::EncSpec),
+}
+
+impl AudioLaneInfo {
+    /// The lane for the route's OUTPUT audio codec `acodec`, from the carried track's facts (PMS
+    /// `samplingRate`, `channels`), against `caps` and the `encode` knob (pure). `None` for every
+    /// codec the pipeline or upstream's PCM path decodes. A track the encode lane takes
+    /// (`Caps::enc_lane_candidate`) is declared AC3 at 48 kHz only: at any other rate, or with the
+    /// rate unknown, there is no lane and the Load is refused rather than fed at the wrong rate.
+    pub fn for_track_with(
+        caps: &plx_platform::devcaps::Caps,
+        encode: bool,
+        acodec: &str,
+        rate: i64,
+        channels: i64,
+    ) -> Option<AudioLaneInfo> {
+        if caps.enc_lane_candidate(acodec, channels, encode) {
+            return (rate == plx_platform::devcaps::ENC_LANE_RATE).then(|| {
+                AudioLaneInfo::Ac3Encode(plx_playback_contract::feed::EncSpec { channels: channels.max(0) as u32 })
+            });
+        }
+        None
+    }
+
+    /// The encode lane's spec, which the Feed's open carries (`OpenStream::encode_lane`).
+    pub fn enc_spec(self) -> plx_playback_contract::feed::EncSpec {
+        match self {
+            AudioLaneInfo::Ac3Encode(spec) => spec,
+        }
+    }
+}
+
 // Per-lane queue byte caps (two-lane feed). Audio is kept small (the TV is RAM-tight and audio
 // frames are tiny) yet large enough to cushion the single demux thread briefly blocking on a full
 // video lane.
@@ -188,7 +228,7 @@ pub(crate) fn speed_fps_ceiling(
 }
 
 #[cfg(test)]
-use plx_play_feed::native_executor::{audio_declaration, load_audio};
+use plx_play_feed::native_executor::{audio_declaration, load_audio, load_audio_codec};
 
 // Route-format adapters for the neutral payload constructor.
 #[cfg(test)]
@@ -4395,6 +4435,69 @@ mod sink_envelope_tests {
         let ps = crate::route::PlaybackSession::IDLE;
         let payload = build_av_payload(&ps, "H264", "DTS", ENVELOPE_FHD60);
         assert!(payload.contains(r#""audio":"DTS""#));
+    }
+
+    /// FORK (RichiL10): an encode-lane track (FLAC/PCM above the PCM path, TrueHD) is declared
+    /// EXACTLY as a native AC3 5.1 48 kHz track: `codec.audio` "AC3", diagnostic 1, no info node and
+    /// no PCM lead. The route decides the lane on the attempt's caps (`route::stream_audio_lane`), and
+    /// leaves a track the attempt decodes lossily in the app (the codec in force) to that decode.
+    #[test]
+    fn encode_lane_tracks_are_declared_as_native_ac3() {
+        use plx_playback_contract::feed::EncSpec;
+        let mut b4 = plx_platform::devcaps::Caps::assumed();
+        b4.audio = "aac,ac3,eac3,dts,opus,flac,alac,pcm".into();
+        for (c, n) in [("ac3", 6), ("eac3", 8), ("dts", 6), ("flac", 2), ("pcm", 2), ("opus", 2)] {
+            b4.audio_channels.insert(c.into(), n);
+        }
+        let lane = |codec: &str, rate: i64, ch: i64, encode: bool| {
+            AudioLaneInfo::for_track_with(&b4, encode, codec, rate, ch).map(AudioLaneInfo::enc_spec)
+        };
+        for (codec, ch) in [("flac", 8), ("flac", 6), ("pcm", 8), ("truehd", 8), ("truehd", 6), ("mlp", 2)] {
+            let info = lane(codec, 48_000, ch, true);
+            assert_eq!(info, Some(EncSpec { channels: ch as u32 }), "{codec} {ch}ch");
+            assert_eq!(load_audio_codec(codec, info), "ac3", "{codec} {ch}ch");
+            assert_eq!(audio_payload_codec(load_audio_codec(codec, info)), Some(("AC3", 1)), "{codec} {ch}ch");
+            // declared as a compressed AC3 track: never as app-decoded PCM, so no pcmInfo and no PCM lead
+            assert_eq!(audio_declaration(load_audio_codec(codec, info), false), Some(("AC3", 1)));
+            let planned = load_audio(load_audio_codec(codec, info), crate::player::RATE_NORMAL, false, None, AudioStack::Liblxa)
+                .map(|a| (a.name, a.diagnostic, a.lead));
+            assert_eq!(planned, Some(("AC3", 1, PcmLead::Off)), "{codec} {ch}ch");
+            // any other rate, or the knob off: no encode-lane declaration
+            assert_eq!(lane(codec, 96_000, ch, true), None, "{codec} {ch}ch 96 kHz");
+            assert_eq!(lane(codec, 48_000, ch, false), None, "{codec} {ch}ch knob off");
+        }
+        // with the knob off a TrueHD track has no declaration at all (the Load is refused)
+        assert_eq!(audio_payload_codec(load_audio_codec("truehd", lane("truehd", 48_000, 8, false))), None);
+        // stereo FLAC is upstream's app-decoded PCM path, at any rate
+        assert_eq!(lane("flac", 96_000, 2, true), None);
+        assert_eq!(audio_payload_codec(load_audio_codec("flac", lane("flac", 96_000, 2, true))), Some(("PCM", 5)));
+        // codecs the TV decodes are untouched
+        assert_eq!(lane("ac3", 48_000, 6, true), None);
+        assert_eq!(load_audio_codec("eac3", None), "eac3");
+        // an assumed (unmeasured) table never takes the lane
+        assert_eq!(
+            AudioLaneInfo::for_track_with(&plx_platform::devcaps::Caps::assumed(), true, "truehd", 48_000, 8),
+            None
+        );
+
+        // the route: the carried track's facts on the attempt's caps
+        let truehd = |channels: i64, rate: i64| crate::route::CarriedAudio {
+            sid: 7, ordinal: 1, codec: "truehd".into(), channels,
+            can_normalize_loudness: false, immersive: false, sample_rate: rate, bit_depth: 24,
+        };
+        let route_lane = |caps: plx_platform::devcaps::Caps, audio: crate::route::CarriedAudio| {
+            let mut ps = crate::route::PlaybackSession::IDLE;
+            crate::route::begin_attempt_for_test(&mut ps, std::sync::Arc::new(caps));
+            crate::route::set_stream_codecs(&mut ps, "hevc", "truehd");
+            crate::route::set_carried_audio_for_test(&mut ps, audio);
+            crate::route::stream_audio_lane(&ps).map(AudioLaneInfo::enc_spec)
+        };
+        assert_eq!(route_lane(b4.clone(), truehd(8, 48_000)), Some(EncSpec { channels: 8 }));
+        assert_eq!(route_lane(b4.clone(), truehd(8, 96_000)), None, "96 kHz stays with the server");
+        assert_eq!(route_lane(b4.clone().with_app_lossy(), truehd(8, 48_000)), None, "the codec in force");
+        // the composed Load says AC3
+        let ps = crate::route::PlaybackSession::IDLE;
+        assert!(build_av_payload(&ps, "H265", "AC3", ENVELOPE_FHD60).contains(r#""audio":"AC3""#));
     }
 
     const DEV_SET: ((u32, u32, u32), (u32, u32, u32)) = ((4096, 2304, 60), (4096, 2176, 60));

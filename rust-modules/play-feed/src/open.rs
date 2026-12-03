@@ -8,6 +8,8 @@ pub struct PhysicalOpen {
     pub audio_codec: String,
     pub pcm_is_lossy: bool,
     pub audio_channels: i64,
+    /// FORK (RichiL10): the route's AC3 encode-lane decision (`ff::enc`), declared at 1x only.
+    pub encode_lane: Option<plx_playback_contract::feed::EncSpec>,
     pub feed_payload: crate::PayloadFacts,
     pub payload_options: crate::PayloadOptions,
     pub original_dv: OriginalDvFacts,
@@ -31,6 +33,7 @@ impl From<plx_playback_contract::feed::OpenStream> for PhysicalOpen {
             audio_codec: stream.audio_codec,
             pcm_is_lossy: stream.pcm_is_lossy,
             audio_channels: stream.audio_channels,
+            encode_lane: stream.encode_lane,
             feed_payload: stream.feed_payload,
             payload_options: stream.payload_options,
             original_dv: stream.original_dv,

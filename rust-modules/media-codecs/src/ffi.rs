@@ -435,6 +435,10 @@ plx_base::dynlib! {
     fn av_frame_make_writable(frame: *mut c_void) -> c_int;
     fn av_frame_unref(frame: *mut c_void);
     fn av_opt_set(obj: *mut c_void, name: *const c_char, val: *const c_char, search_flags: c_int) -> c_int;
+    // FORK (RichiL10): channel roles and the 5.1(side) layout for the AC3 encode lane
+    // (`plx_play_feed`'s `ff_enc.rs`). Public libavutil API since FFmpeg 5.1.
+    fn av_channel_layout_channel_from_index(layout: *const AVChannelLayout, idx: c_uint) -> c_int;
+    fn av_channel_layout_from_string(layout: *mut AVChannelLayout, s: *const c_char) -> c_int;
     fn av_get_pix_fmt(name: *const c_char) -> c_int;
     // Container tags. Borrowed, never freed: the entry belongs to the dictionary, which belongs to
     // the AVStream, which `avformat_close_input` frees — so every read must copy before the close.
