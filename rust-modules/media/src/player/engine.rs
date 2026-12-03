@@ -1901,6 +1901,100 @@ mod prime_livelock_tests {
         assert_viewer_resume_primes(14_754, 10_800_000_000);
     }
 
+    /// FORK (RichiL10): a paused UHD remux. Starfish's 8 MiB source buffer took 500 ms of video
+    /// (under `PRIME_NS`) and replies BufferFull, the clock is held so the presented position
+    /// never moves, and the audio floor is met. Before the fix the ResumePrime waited forever;
+    /// a full native video sink must count as a primed decoder, while an accepting sink with the
+    /// same 500 ms must still wait.
+    #[test]
+    fn a_full_native_video_sink_releases_resume_prime_below_prime_ns() {
+        let _serial = plx_base::testlock::serial();
+        struct Restore {
+            runway: i64,
+            video_tail: i64,
+            audio_tail: i64,
+            audio_expected: bool,
+            pts_shift: i64,
+            presented: i64,
+            paused: bool,
+            feed_state: u8,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                FEED_SHARED.hls_prime_runway_ms.store(self.runway, Ordering::Relaxed);
+                FEED_SHARED.hls_video_tail_ns.store(self.video_tail, Ordering::Relaxed);
+                FEED_SHARED.hls_audio_tail_ns.store(self.audio_tail, Ordering::Relaxed);
+                FEED_SHARED.hls_audio_expected.store(self.audio_expected, Ordering::Relaxed);
+                FEED_SHARED.pts_shift.store(self.pts_shift, Ordering::Relaxed);
+                FEED_SHARED.pres_fed.store(self.presented, Ordering::Relaxed);
+                FEED_SHARED.dg_feed_state.store(self.feed_state, Ordering::Relaxed);
+                FEED_TX.commit_paused(self.paused);
+                FEED_SHARED.reset_hls_clock_for_test();
+                plx_play_feed::ffi_host::force_clocksink_for_test(false);
+            }
+        }
+
+        plx_play_feed::ffi_host::force_clocksink_for_test(true);
+        FEED_SHARED.reset_hls_clock_for_test();
+        let base = 10_000_000_000;
+        let _restore = Restore {
+            runway: FEED_SHARED.hls_prime_runway_ms.swap(3_000, Ordering::Relaxed),
+            video_tail: FEED_SHARED.hls_video_tail_ns.swap(base + 3_500_000_000, Ordering::Relaxed),
+            audio_tail: FEED_SHARED.hls_audio_tail_ns.swap(base + 3_500_000_000, Ordering::Relaxed),
+            audio_expected: FEED_SHARED.hls_audio_expected.swap(true, Ordering::Relaxed),
+            pts_shift: FEED_SHARED.pts_shift.swap(0, Ordering::Relaxed),
+            presented: FEED_SHARED.pres_fed.swap(base, Ordering::Relaxed),
+            paused: FEED_TX.paused.swap(true, Ordering::Relaxed),
+            feed_state: FEED_SHARED.dg_feed_state.swap(1, Ordering::Relaxed),
+        };
+        let pause = match FEED_SHARED.prepare_hls_user_pause().expect("reserve user Pause") {
+            plx_playback_contract::feed::HlsUserPause::Issue(token) => token,
+            other => panic!("unexpected Pause reservation: {other:?}"),
+        };
+        assert_eq!(
+            FEED_SHARED.complete_hls_user_pause(pause, true),
+            plx_playback_contract::feed::HlsPauseCompletion::Accepted
+        );
+        assert_eq!(
+            FEED_SHARED.prepare_hls_user_resume(true),
+            Some(plx_playback_contract::feed::HlsUserResume::Prime)
+        );
+
+        let mt = unsafe { plx_base::task::MainThread::assume() };
+        let mut eng = engine_after_reload();
+        eng.prime_play = false;
+        arm_live_clock_prime(&mut eng);
+        assert_eq!(eng.seek_base_pts, base);
+        FEED_TX.commit_paused(false);
+        // What Starfish accepted before its source buffer filled: 500 ms of video, audio past its floor.
+        eng.max_fed_video_pts = base + 500_000_000;
+        eng.max_fed_audio_pts = base + PRIME_AUDIO_NS + 100_000_000;
+        let before = plx_play_feed::ffi_host::play_calls_for_test();
+        try_prime(&mt, &mut eng);
+        assert_eq!(
+            plx_play_feed::ffi_host::play_calls_for_test(),
+            before,
+            "an ACCEPTING sink with 500 ms of video is not primed yet",
+        );
+        assert!(eng.prime_play);
+
+        // The video lane parks on BufferFull holding the next AU.
+        push_segment_at(&mut eng, base + 500_000_000);
+        let mut eof: c_int = 0;
+        let qv = &mut **eng.aq_video.as_mut().unwrap() as *mut plx_play_feed::aq::AuQueue;
+        let n = plx_play_feed::aq::aq_pop(qv, &mut eof);
+        assert!(!n.is_null());
+        eng.pending_video = Some(plx_play_feed::feed_state::AuBox(n));
+        FEED_SHARED.dg_feed_state.store(2, Ordering::Relaxed);
+        try_prime(&mt, &mut eng);
+        assert_eq!(
+            plx_play_feed::ffi_host::play_calls_for_test(),
+            before + 1,
+            "a full native video sink below PRIME_NS must release the ResumePrime",
+        );
+        assert!(!eng.prime_play);
+    }
+
     fn assert_viewer_resume_primes(runway_ms: i64, playable_ns: i64) {
         let _serial = plx_base::testlock::serial();
         struct Restore {
