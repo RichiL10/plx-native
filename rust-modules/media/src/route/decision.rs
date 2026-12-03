@@ -3062,6 +3062,16 @@ pub fn publish_automatic_route_intent(
     AutomaticIntentResult::Accepted
 }
 
+/// FORK (RichiL10): **is an automatic route request published and not yet claimed?** The Original
+/// demux worker that publishes `OriginalToHls` then leaves its read loop and sets EOF, so a nearly
+/// empty queue (`EmergencyLowBuffer` fires under 2 s) drains and the feed pushes EOS before the pump
+/// claims the request. Without this term the end-of-stream latch saw nothing in flight and ended
+/// the film at its playhead (measured on an LG B4, 2026-12-03: `switching to 22000kbps 3840x2160
+/// HLS`, then `EOS reached: playpos=318s/6465s -> ended`), discarding the fallback.
+pub fn automatic_intent_pending() -> bool {
+    PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner()).pending_auto.is_some()
+}
+
 /// Queue the latest explicit route contract. Unlike an automatic request it survives pre-roll and
 /// an Original trial. Multiple user changes coalesce to the newest desired contract; their durable
 /// fields already live in `Session`, so one later rebuild applies the whole projection.

@@ -506,7 +506,13 @@ impl PlayerReadout {
                 } else {
                     PlaybackState::Playing
                 };
-                if p.tick.eos_pushed && !self.ended
+                // FORK (RichiL10): never while a route change is in flight. An Original whose Auto
+                // watchdog handed over to HLS has set EOF on purpose (its demux left the read
+                // loop), so the pipeline reports end-of-stream mid-film; latching it here ended
+                // the playback at the playhead and discarded the fallback (LG B4, 2026-12-03:
+                // `EOS reached: playpos=318s/6465s -> ended`). The landing replaces the engine;
+                // a refused fallback fails through `demux_io_failed` instead.
+                if p.tick.eos_pushed && !self.ended && p.nothing_in_flight
                     && stream_ended(self.raw.playpos_ns, p.duration_ns, self.raw.pipeline_eos) {
                     self.ended = true;
                 }
@@ -856,6 +862,21 @@ mod tests {
         assert!(r.ended(), "a later frame without the EOS does not un-end it");
         r.step(tap(1));
         assert!(!r.ended());
+    }
+
+    /// FORK (RichiL10): an Original handing over to HLS has set EOF on purpose, so the pipeline's
+    /// end-of-stream mid-film must not end the playback while that route change is in flight; once
+    /// nothing is in flight the same facts end it as before.
+    #[test]
+    fn the_stream_does_not_end_while_a_route_change_is_in_flight() {
+        let pushed = |p: Presentation| Presentation { tick: tick(Stage::Streaming, true), ..p };
+        let mut said = FeedRaw::IDLE;
+        said.pipeline_eos = true;
+        let in_flight = Presentation { nothing_in_flight: false, duration_ns: 6_465_000_000_000, ..pres(Stage::Streaming) };
+        let mut r = stepped(&[ReadoutEvent::FactsIngested(said), ReadoutEvent::Presented(pushed(in_flight))]);
+        assert!(!r.ended(), "the handover's EOF is not the end of the film");
+        r.step(ReadoutEvent::Presented(pushed(Presentation { nothing_in_flight: true, ..in_flight })));
+        assert!(r.ended(), "with nothing in flight the pipeline's end-of-stream ends it");
     }
 
     // ---- the seek family: the requested epoch, the derived `seeking` (L3b step 1) ----

@@ -1060,7 +1060,11 @@ fn apply_paused_seek_step(ps: &mut crate::route::PlaybackSession, pa: &mut super
 /// (`Stage::Loading` -> Connecting) and an HLS rebuffer are real work and are decided before this
 /// is asked.
 fn nothing_in_flight() -> bool {
-    !super::claim_hold::active() && !crate::route::flight_outstanding()
+    // FORK (RichiL10): a published, still unclaimed automatic route request is in flight too: the
+    // Original worker that published it has already set EOF (`route::automatic_intent_pending`).
+    !super::claim_hold::active()
+        && !crate::route::flight_outstanding()
+        && !crate::route::automatic_intent_pending()
 }
 
 /// The playback trace generation `refuse601` already refused (0: none yet). One request is refused
