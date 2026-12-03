@@ -465,7 +465,7 @@ fn the_playing_item_cache_is_not_trusted_once_the_item_has_played() {
     // a fresh landing of the played item is a fresh read
     set_current_for_test(test_state(), Some(page(vec![embedded.clone()])));
     install_playing(test_state(), cached_playing(test_state(), SRV_A, "42"));
-    assert!(install_landed_detail(test_state(), test_adapter(), Some(page(vec![embedded]))));
+    assert!(install_landed_detail(test_state(), test_adapter(), Some(page(vec![embedded])), &plx_plex::plex::ClientKeys::default(), false));
     assert!(cached_playing(test_state(), SRV_A, "42").is_some(), "read after the playback: trusted again");
     clear(test_state(), test_adapter());
 }
@@ -587,13 +587,13 @@ fn a_detail_read_in_flight_across_a_watched_edit_installs_with_it_made_again() {
     state.ledger.landed(older);
     assert!(run(&mut state, adapter, MetadataCmd::RequestDetail { sid, rk: "42".into() })); // the read goes out…
     let pressed = state.ledger.record(&at, crate::viewstate::ViewEdit::Watched(true)); // …then the press
-    assert!(install_landed_detail(&mut state, adapter, Some(fresh())));
+    assert!(install_landed_detail(&mut state, adapter, Some(fresh()), &plx_plex::plex::ClientKeys::default(), false));
     assert_eq!(tile_state(&state), Some((true, 0)));
 
     // a read requested after the press's write LANDED: the server has it, its answer stands
     state.ledger.landed(pressed);
     assert!(run(&mut state, adapter, MetadataCmd::RequestDetail { sid, rk: "42".into() }));
-    assert!(install_landed_detail(&mut state, adapter, Some(fresh())));
+    assert!(install_landed_detail(&mut state, adapter, Some(fresh()), &plx_plex::plex::ClientKeys::default(), false));
     assert_eq!(tile_state(&state), Some((false, 4)), "the server's answer stands");
 }
 
@@ -629,7 +629,7 @@ fn a_single_episode_flip_steps_the_season_count_and_the_re_read_overwrites_it_wi
     // the server says two of three are watched (one of them elsewhere), after the optimistic step
     set_watched_local(test_state(), &ep, true);
     assert_eq!(count(), 1);
-    assert!(install_landed_detail(test_state(), test_adapter(), Some(show(2))));
+    assert!(install_landed_detail(test_state(), test_adapter(), Some(show(2)), &plx_plex::plex::ClientKeys::default(), false));
     assert_eq!(count(), 2, "the re-read overwrites the optimistic count with the server's number");
     clear(test_state(), test_adapter());
 }
@@ -704,4 +704,24 @@ fn an_offset_moves_the_loaded_item_and_the_episode_it_names_and_only_when_it_dif
     assert_eq!(d.resume_ms, 7_000);
     assert_eq!((d.episodes.get(0).unwrap().resume_ms, d.episodes.get(1).unwrap().resume_ms), (42_000, 6), "no other episode moved");
     clear(test_state(), test_adapter());
+}
+
+#[test]
+fn pdf_proposal_on_deck_watch_flip_is_immediate_outside_the_loaded_season() {
+    let _guard = plx_base::testlock::serial();
+    let mut state = MetadataState::default();
+    state.current = Some(Detail {
+        sid: SRV_A, rk: "show".into(), kind: "show".into(), is_show: true,
+        on_deck: Some(Episode { rk: "next".into(), season: 2, resume_ms: 60_000, dur_ms: 120_000, ..Default::default() }),
+        ..Default::default()
+    });
+    assert!(!set_watched_local(&mut state, &crate::viewstate::ViewAt::leaf(SRV_B, "next"), true));
+    let at = crate::viewstate::ViewAt::leaf(SRV_A, "next");
+    assert!(set_watched_local(&mut state, &at, true), "the on-deck copy is a mounted view of this leaf");
+    let ep = state.current.as_ref().unwrap().on_deck.as_ref().unwrap();
+    assert!(ep.watched);
+    assert_eq!(ep.resume_ms, 0);
+    assert!(!state.current.as_ref().unwrap().watched, "one episode never marks the whole show");
+    assert!(set_watched_local(&mut state, &at, false));
+    assert!(!state.current.as_ref().unwrap().on_deck.as_ref().unwrap().watched);
 }

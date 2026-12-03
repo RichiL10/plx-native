@@ -73,7 +73,7 @@ struct Row {
 
 const ROWS: [Row; 4] = [
     Row {
-        name: "Library", mount: movies_library, arrival: Place::Content, up_lands: Some("collections"), own_pill: TAB_KEY_MOVIES,
+        name: "Library", mount: movies_library, arrival: Place::Content, up_lands: Some("library"), own_pill: TAB_KEY_MOVIES,
         back_from_content: &[Out::Stay(Place::Content), Out::Stay(Place::Header), Out::Stay(Place::Nav), Out::Leave("library:BackToHome")],
         back_from_header: &[Out::Stay(Place::Nav), Out::Leave("library:BackToHome")],
         back_from_nav: &[Out::Leave("library:BackToHome")],
@@ -220,8 +220,15 @@ impl Rig {
     }
 }
 
-/// The Movies library, reached by its strip pill from Home, settled.
+/// The Movies grid, reached by its strip pill from Home. Give each table cell its own profile
+/// so the saved pages in the shared scratch session do not carry across cells.
 fn movies_library() -> Rig {
+    use plx_plex::plex::session;
+    let scope = session::current_gen().wrapping_add(1);
+    session::publish_profile_for_test(Some(session::UserRef {
+        uuid: format!("u-page-regions-{scope}"),
+        ..Default::default()
+    }), scope);
     let mut r = Rig::new();
     super::show_page(&mut r.d, AppArg::Home);
     r.frames(40);

@@ -466,7 +466,7 @@ moved (`plxnative-rec check` refused the fresh recording for one 13-character st
 the committed one refused a measurement table miss from frame 304); `6-settings-family` and
 `12-filmography-detail-return` replayed `verdict=SAME` on the new tree. The owner decided the
 alphabet's answer (2026-10-20): ONE general pattern, `[0-9]{4} · ([0-9]+h )?[0-9]+m`, not the one
-literal (sourced in `_sources.year_length_caption`: `year_length`, `fmt::duration_minutes_in`,
+literal (sourced in `_sources.year_length_caption`: `caption_policy::part_value` (Year, Length), `fmt::duration_minutes_in`,
 `core.duration_hours` / `core.duration_minutes`, and `tests/mock_pms.py` `_base` / `_movie`, which draw
 the year and the length). The fresh recording (`tests/focusfp.sh --rec --only 1`) passed
 `plxnative-rec check` with that pattern and nothing else added, and only
@@ -601,14 +601,85 @@ interval and halved idle sleeps, passed `plxnative-rec check`, and were installe
 `tools/plxnative-rec rerecord`, anchors retained. `make check-replay` replays all three with
 `verdict=SAME` in Targets and Resolve and every difference counter at zero.
 
-The player's BACK offer dismissal (`HudState::dismissed_offer`, after `last_offer` in
-`PlayerScreen`'s canon and shape string; `SCREEN_SHAPES_PIN` `0xb633_b65b_ed93_ca93` ->
-`0xe208_abdc_a1df_2158`) moved the state shape from 12149748892022442062 to
-2549725339362397449. The census is part of the fingerprint even though no anchor mounts the player,
-so all three anchors were refused on load. They were recorded again against the synthetic server
-with `tests/focusfp.sh --rec --only 1,6,12` and installed with `tools/plxnative-rec rerecord`,
-anchors retained. The first `6-settings-family` recording ran past the reader's record budget
-(`Malformed { what: "record JSON/budget" }`), so it was recorded once more on the default settle
-and imported over its own fixture with `anchor: true` restored; the shape had already moved, so
-this was still that bump's re-record, not a rebaseline. `tests/replay_fixtures.py` replays all
-three with `verdict=SAME` in Targets and Resolve and every difference counter at zero.
+Opt-in playback diagnostics adds the Settings root's recorder status and addressed query/reply
+shape. The three anchors were observed failing the old shape preflight, then recorded afresh
+against tests/mock_pms.py with tests/focusfp.sh --rec --only 1,6,12 (350 ms key interval and
+halved settle waits). The busy host needed a longer mock startup wait. They were checked and
+installed with tools/plxnative-rec rerecord, preserving anchor flags; the synthetic alphabet
+adds only the new English labels and the deterministic status/off codec vocabulary.
+
+The approved Home/Detail hero proposal changes metadata weight and size, title fallback size,
+facts wording, and the shared hero geometry. CI observed all three anchors refusing with
+`replay measurement table miss`. The wider hero column also exposed an accidental dependency
+in route-page layout; `theme::layout::ROUTE_COPY_W` now preserves the route family's 660 px
+column independently of the hero's 943 px reading column. All three flows were recorded afresh
+against the synthetic mock on the integrated tree with `tests/focusfp.sh --rec --only 1,6,12`
+(350 ms keys, 1 s boot settle, 1.5 s final settle). Each passed the synthetic vocabulary check;
+only its recording segment was replaced, with the identical manifests and anchor flags retained.
+The alphabet adds source-backed Movie/TV Show labels, remaining minutes and medium-format
+English dates. Both Targets and Resolve must pass the complete recordings before landing.
+
+The contextual Library favorites editor adds `SettingsPage::LibraryFavourites` to the argument
+shape (`state_fp` 3894237859247589253 → 8768599049636669478). All three old anchors failed shape
+preflight, were recorded afresh against the synthetic mock with `tests/focusfp.sh --rec --only
+1,6,12`, and installed with `plxnative-rec rerecord`, preserving anchors. Targets and Resolve
+replay every frame with all difference counters zero.
+
+The Settings v2 root (stage 1: Libraries / Playback / System / Support groups, a Diagnostics row and
+page, the 48 title) changed recorded behaviour without moving the shape (`state_fp`
+2626795085001354380): the old `6-settings-family` was observed being refused in both modes
+(`replay: REFUSED — replay measurement table miss`), because the new root draws text the recording
+never measured. `tests/focusfp.sh` flow 6 now steps down twice from Privacy to reach Legal, since
+Diagnostics sits between them. The anchor was recorded afresh on the unchanged shape
+(`tests/focusfp.sh --rec --only 6`, old fixture removed, `tools/plxnative-rec import`, `anchor: true`
+restored) and replayed SAME in Targets and Resolve on three consecutive runs. The closed alphabet
+adds `Settings` and `SUPPORT` (`_sources.settings_v2`).
+
+Settings v2 stages 2-4 (the Privacy & data page and the Legal index, document and About restyled with
+the follow-focus left column and 48 title, the disabled-state ghost pill, the entry dip and held-
+narrative push motion) again changed recorded behaviour without moving the shape (`state_fp`
+2626795085001354380): the committed `6-settings-family` was observed being refused in both modes
+(`replay: REFUSED — replay measurement table miss`). The flow's keys still reach Privacy and Legal
+(overlay sequence settings, privacy, settings, legal, settings), so the script is unchanged. The
+anchor was recorded afresh (`tests/focusfp.sh --rec --only 6`, old fixture removed, `plxnative-rec
+import`, `anchor: true` restored, manifest byte-identical) and replayed SAME in Targets and Resolve
+on three consecutive runs. The closed alphabet adds `Legal`, `Privacy` and `Privacy &` (the page
+titles, measured word by word; `_sources.settings_v2`).
+
+The Continue Watching redesign (the stills row, the page that stays on the hero while a Continue Watching
+tile holds focus, the one-line still footer with the episode tag) changed recorded behaviour without moving the shape
+(`state_fp` 5612583773909772043): all three committed anchors were observed diverging on frame 3, where the
+hubs land (`replay: diverge f=3 ...`), then refusing (`replay: REFUSED — replay measurement table miss`), in both
+modes, on CI's macOS simulator job and locally (`make check-replay`, six failures). The `hero_auto` gate was ruled
+out by replaying against a build with it disabled (the same `got` hash on all three); the measurement delta
+is exactly ten new Width keys, the footer's started lines (`32m left`, `S2 E2 · 32m left` and four more pairs; the old
+`S2 · E2 · 32m left` is gone), and the row's geometry is hashed shelf state. The recordings' input key
+sequences are unchanged. The anchors were recorded afresh on the unchanged shape (`tests/focusfp.sh --rec --only 1,6,12`, 350 ms
+keys, 1 s boot settle, 1.5 s final settle), checked, and only each recording segment replaced (the manifests are
+byte-identical, `anchor: true` kept), then replayed SAME in Targets and Resolve on three consecutive runs and at the
+CI window (960x540). `focusfp_check.py` flow 1 now expects the first shelf, Continue Watching, to hold the page
+(`snapt=0 row=0`) and the second shelf to dive (`snapt=1 row=1`). The closed alphabet gains `[0-9]+m left` and
+`S[0-9]+ E[0-9]+ · [0-9]+m left` (`_sources.cw_stills_footer`).
+
+The Home hero (owner's board CW-13 v2: Home's own text ladder over the action row, the Continue Watching
+tiles at a 40 px gap with their footer below the art, the flat action row with the pager following Info in it
+(the anchors were recorded while it still stood at the right margin; the board's correction then moved it into
+the row), and the content-following hero shade) changed recorded behaviour without moving the shape (`state_fp`
+5612583773909772043): all three committed anchors were observed diverging on Home's first drawn frames
+(`replay: diverge f=3` on `1-boot-home-chip-grid`, f=4 on `12-filmography-detail-return`, f=5 on
+`6-settings-family`), then refusing (`replay: REFUSED — replay measurement table miss`), in both modes
+(`make check-replay`, six failures). The anchors were recorded afresh on the unchanged shape
+(`tests/focusfp.sh --rec --only 1,6,12`, 350 ms keys, 1 s boot settle, 1.5 s final settle), and
+`plxnative-rec check` refused all three for one string, an episode hero's one bold label ("S<n>, E<n> ·" and the
+mock's synthetic title, `ui/src/fmt.rs` `episode_kicker`), which the closed alphabet gains as
+`S[0-9]+, E[0-9]+ · s[0-9a-f]{8}` (`_sources.hero_episode_label`). Only each `rec-0000.jsonl` was replaced (the
+manifests equal the new recorder's header field for field, `anchor: true` kept); the replays are SAME in
+Targets and Resolve with every difference counter at zero on three consecutive runs, one of them at the CI
+window (960x540).
+
+The Home Resume pill measures a compact remaining duration, and the episode hero measures a season
+and episode address as part of its metadata row. Both replay modes refused all three old anchors
+with a measurement table miss. The anchors were re-recorded with
+`tests/focusfp.sh --rec --only 1,6,12`, keeping the same inputs and manifests. The closed alphabet
+adds the three exact strings from the seed-1 mock. Targets and Resolve both match all frames at
+960x540.

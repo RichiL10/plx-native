@@ -58,9 +58,13 @@ pub(super) fn recorder_end_frame(
 }
 
 /// The per-iteration values that cross a phase boundary. Reset at the top of every iteration
-/// (`Frame::begin`); every field is written by exactly one phase and read by the ones after it.
+/// (`Frame::begin`); every field is written by one phase and read by the ones after it, except
+/// `ctrl`, which `content_requests` may re-resolve once after a player request changes the
+/// metadata store's skipped set.
 pub(crate) struct Frame {
-    /// The HUD's control slot for this frame, sampled once before input is read.
+    /// The HUD's control slot for this frame, sampled by `Frame::begin` for input and the pump.
+    /// `content_requests` re-resolves it once, and pushes it to the page, on a frame where BACK
+    /// dismissed an offer; `update` and `report` read the refreshed value.
     pub(crate) ctrl: plx_appkit::player_hud::ControlSlot,
     /// `clock::now()` at the ingest boundary — THE frame time every phase after it uses.
     pub(crate) now: u32,
@@ -123,7 +127,7 @@ pub(crate) unsafe fn run(app: &mut App) {
         // the input. Eight phases between the nine stamps, named after the frame algorithm
         // the restructure moves this loop onto (spec §3.3/§8.4); on THIS loop navcommit
         // precedes tick_drain, and the FRAMEDROP line prints them in the algorithm's order.
-        let mut fr = Frame::begin(&app.player.session, app.bridge.metadata_view());
+        let mut fr = begin_product_frame(app);
         let first_controlled_frame = app.boot_initial.is_some() && app.prev == 0;
         let fr = &mut fr;
         app.instr.mark(plx_base::diag::heartbeat::Phase::Top); // also starts the visit's hang interval
@@ -207,17 +211,8 @@ pub(crate) unsafe fn run(app: &mut App) {
         // **Publish the frame's inputs into the tree** (spec §2.3) before the dispatcher's frame and
         // the draw, so every owned screen in one frame reads one consistent picture: the playback
         // session and the calendar date, see `publish_frame`.
-        if app.adapters.player.poll_repair(&mut app.player.repair) {
-            plx_machine::idle::invalidate();
-        }
-        // A timed-out native Load parked by teardown is released here, on the main thread, the
-        // first frame after its media thread returns (`player::engine::AbandonedLoad`).
-        plx_media::player::engine::reap_abandoned_load(&mut app.adapters.player);
-        // …and a real stop's off-frame `Unload` gets its main-thread tail (gate, epoch, ACB,
-        // D1) the first frame after it returns (`player::engine::PendingRelease`).
-        plx_media::player::engine::poll_release_frame(&mut app.player.session, &mut app.adapters.player);
-        app.player.session.repair_status = app.player.repair.state();
-        publish_frame(&mut app.bridge, &app.player.session, was_player);
+        poll_player_release(app);
+        publish_product_frame(app, was_player);
         // The container runs its frame: the pending navigation's commit (at `PageDip`'s floor),
         // then the owned screens' inputs, ticks, timers and effects. `app/bridge.rs` is the seam.
         let supplied = match app.rec.replay_results(|id| app.bridge.recorded_client(id)) {
@@ -305,14 +300,29 @@ pub(crate) unsafe fn run(app: &mut App) {
     }
 }
 
+/// Settle repair and exact native release before publishing this frame's playback facts.
+fn poll_player_release(app: &mut App) {
+    if app.adapters.player.poll_repair(&mut app.player.repair) {
+        plx_machine::idle::invalidate();
+    }
+    // A timed-out Feed Load and an off-frame Unload get their main-thread tails here.
+    #[cfg(feature = "play-feed")]
+    {
+        plx_media::player::reap_abandoned_load(&mut app.adapters.player);
+        plx_media::player::poll_release_frame(&mut app.player.session, &mut app.adapters.player);
+    }
+    app.player.session.repair_status = app.player.repair.state();
+}
+
 /// **What the loop publishes into the Bridge once per iteration**, ahead of the dispatcher frame and
 /// the draw: the playback session ([`super::bridge::Bridge::publish_playback`]) and today's
 /// calendar date ([`super::bridge::Bridge::publish_today`]). The date comes from [`clock::today`],
 /// which this call is the one caller of: it answers [`clock::REPLAY_DATE`] under a replay (the
 /// recorded tick is set at the top of the iteration) and the platform's date, read at most once a
 /// minute, otherwise. A screen then receives the date through `AppViews::today` and reads no clock.
-fn publish_frame(bridge: &mut super::bridge::Bridge, session: &plx_media::route::PlaybackSession, was_player: bool) {
-    bridge.publish_playback(session, was_player);
+fn publish_frame(bridge: &mut super::bridge::Bridge, session: &plx_media::route::PlaybackSession,
+    was_player: bool, viewer_paused: Option<bool>) {
+    bridge.publish_playback(session, was_player || plx_media::route::is_preview(session), viewer_paused);
     bridge.publish_today(clock::today());
 }
 
@@ -324,6 +334,12 @@ fn publish_frame(bridge: &mut super::bridge::Bridge, session: &plx_media::route:
 /// describes THIS frame and a spring's velocity can be judged as travel-this-frame rather than as
 /// a bare units-per-second.
 fn clock_and_press(app: &mut App, fr: &mut Frame) {
+    plx_platform::playback_trace::tick();
+    if let Some((to, status)) = app.bridge.playback_trace_poll() {
+        app.pages.emit(to, plx_machine::machine::Fx::Deliver(to,
+            plx_machine::machine::Delivery::Screen(plx_ui::screen::ScreenEvent::App(
+                plx_screens::registry::AppMsg::PlaybackTrace(status)))));
+    }
     if app.boot_initial.is_some() && app.prev == 0 {
         plx_base::eventlog::log(&format!("bootstrap: first-loop tree={:016x} now={}", app.pages.state_hash(), fr.now));
     }
@@ -376,14 +392,15 @@ fn clock_and_press(app: &mut App, fr: &mut Frame) {
 
 /// **Make sure the player has a compiled HUD**, on each player frame in `prepare_window` (inside the frame
 /// iteration, before the draw): the app's layer is where the current locale is read
-/// (`plx_platform::i18n::current()`), and the compile gets it as an argument. The compile runs once per
-/// process: [`boot_hud`] does it at boot, and this does it on the first player frame when boot did not (a
-/// controlled replay or record run) and for the `plxnative-hud=<path>` package, which is read and compiled
-/// on that frame too, so THAT frame pays the compile. A language change does not recompile: the language is
-/// fixed for the process (`i18n`'s `CURRENT` is a `OnceLock`; a changed setting is the "confirmed next-launch"
-/// one) and takes effect at the next launch. Every compile is handed to the mounter ([`adopt_hud`]), so the next
-/// player instance is constructed with the current one. `builtin:classic` always loads, so after this
-/// `app.hud` is `Some`.
+/// (`plx_platform::i18n::current()`), and the compile gets it as an argument. The classic HUD compiles once, at
+/// boot ([`boot_hud`]). A dev package (`plxnative-hud=<path>`, read and compiled on that frame, so THAT frame pays the
+/// compile) and a controlled run compile on their first player frame. A chosen package compiles in
+/// `Bridge::huds_tick`, in each frame's prepare window, when the resolved selection names a package not yet compiled
+/// for this language: the fit, the price and the load are one tick each (so one frame never carries two compiles), and
+/// none runs while a player is up. Every compile reaches the mounter through [`adopt_hud`]. A
+/// language change does not recompile: the language is fixed for the process (`i18n`'s `CURRENT` is a `OnceLock`; a
+/// changed setting is the "confirmed next-launch" one) and takes effect at the next launch. `builtin:classic` always
+/// loads, so after this `app.hud` is `Some`.
 fn refresh_hud(app: &mut App) {
     use plx_appkit::player_hud::loaded::{DevHud, DevStep};
     let cx = plx_platform::i18n::current();
@@ -429,6 +446,7 @@ pub(super) fn boot_hud(bridge: &mut super::bridge::Bridge, controlled: bool) -> 
         return None;
     }
     let loaded = plx_appkit::player_hud::loaded::load_classic(plx_plex::plex::identity::version(), plx_platform::i18n::current(), bridge.measure());
+    bridge.huds_start(loaded.clone());
     let mut hud = None;
     adopt_hud(bridge, &mut hud, loaded);
     hud
@@ -467,25 +485,30 @@ unsafe fn prepare_window(app: &mut App, fr: &mut Frame) {
     super::adapters::poster::drain_decoded();
 
     fr.player = matches!(app.route(), AppArg::Player);
+    // The HUD package store's tick: three flag tests while nothing is in flight. A package the viewer
+    // picked, or a profile's own pick that a seat change brought in, is compiled one stage per tick (fit, price,
+    // load) with no player up (never while one is mounted or a playback is starting) and taken into use here, so a
+    // mounted page below draws it from the frame it lands on.
+    if let Some(hud) = app.bridge.huds_tick(fr.player) {
+        adopt_hud(&mut app.bridge, &mut app.hud, hud);
+    }
     // ---- the player page's per-frame HUD SNAPSHOT (`HudModel`) ----
     //
-    // Sampled ONCE here and pushed into the screen as a value, so nothing the page prepares or
-    // draws reads a process global (`docs/sans-io.md`). Here, and not at the top of the iteration,
-    // because it must see everything the frame has changed: the pump (`playback_tick`) has
+    // Refreshed here and pushed into the screen as a value, so nothing the page prepares or
+    // draws reads a process global (`docs/sans-io.md`). This second publication includes
+    // everything the frame has changed: the pump (`playback_tick`) has
     // republished the playhead, the seek target and the pipeline state, and the dispatcher's frame
     // and `update` have run the screen's own `publish` — `TX.scrub_ns`, which the scrub preview
     // draws, is written by the page's `Tick` and its keys, and a snapshot taken before them would
     // draw it a frame late. Ahead of everything that reads the model: the clock fingerprint just
     // below (the present gate's input) and, on a presenting frame, the draw (`draw`). The
-    // dispatcher's own `prepare` pass runs earlier, inside `bridge::frame_with_tap`, and so reads
-    // the PREVIOUS frame's snapshot exactly as it reads the previous frame's `busy` and `transport` —
-    // except `scrub_ns`, which the page's `prepare` takes from its own scrub (a held scrub moves the
-    // target by seconds a frame, and the clock prewarm warms only the displayed second and the next).
+    // dispatcher receives the current transport and marker facts before its input/Tick from
+    // `publish_player_model`; this refresh includes the changes that turn made. The scrub's clock
+    // prewarm takes its target from the screen's own scrub, which may have moved during that Tick.
     if fr.player {
-        let model = hud_model(&app.player.session, app.bridge.metadata_view());
+        publish_player_model(app);
         refresh_hud(app);
         if let Some(player) = super::bridge::player_mut(&mut app.pages) {
-            player.model = model;
             if let Some(hud) = app.hud.as_ref() {
                 if !std::sync::Arc::ptr_eq(&player.compiled, &hud.compiled) {
                     player.compiled = std::sync::Arc::clone(&hud.compiled);
@@ -617,26 +640,65 @@ unsafe fn prepare_window(app: &mut App, fr: &mut Frame) {
 }
 
 /// **The player HUD's [`HudModel`] for this frame**: every process global its presentation reads,
-/// sampled once. Each field is the expression its own doc in `appkit/player_hud/model.rs` names;
+/// sampled for one publication. Each field is the expression its own doc in `appkit/player_hud/model.rs` names;
 /// `bitmap_by_key` is the media function `draw_subtitle_bitmap` fetches a cue's rects with, injected
 /// so appkit never names the player's globals. Allocation-free: a dozen atomic loads, plus the image
 /// cue lookup (`active_bitmap_key`, one lock only while an image subtitle track is selected).
 ///
 /// The playhead is read once and the cue lookup takes that same sample, so the two cannot straddle a
 /// media-thread publication. App-side by construction: the app crate is where globals are read, the
-/// screen and the draw receive the value (`prepare_window` is the one caller).
+/// screen and the draw receive the value through `publish_player_model`, before dispatch and drawing.
 fn hud_model(
     ps: &plx_media::route::PlaybackSession,
     meta: plx_data::metadata::MetadataView<'_>,
+    viewer_paused: bool,
+    live_clock_and_lane: bool,
 ) -> plx_appkit::player_hud::model::HudModel {
-    let playpos_ns = plx_media::player::playpos_ns();
+    let position_ns = plx_media::player::playpos_ns(ps);
+    let playpos_ns = position_ns.unwrap_or(0);
+    let duration_ns = plx_media::player::duration_ns(ps);
+    let loading = plx_media::player::loading(ps);
+    let seeking = plx_media::player::state(ps) == plx_media::player::PlaybackState::Seeking
+        || plx_media::player::seek_pending(ps).is_some();
+    let scrub_ns = plx_media::player::TX.scrub_ns.load(Relaxed);
+    let advancing = plx_media::player::state(ps) == plx_media::player::PlaybackState::Playing;
+    let (is_episode, is_movie) = meta.now_playing().map_or((false, false), |n| (n.is_real_episode, n.is_movie));
+    let projected_end_time = if plx_appkit::player_hud::model::end_time_is_eligible(
+        plx_appkit::player_hud::model::EndTimeEligibility {
+            enabled: live_clock_and_lane && plx_media::route::hud_end_time(),
+            is_movie_or_episode: is_episode || is_movie,
+            is_preview: plx_media::route::is_preview(ps),
+            advancing,
+            viewer_paused,
+            seeking,
+            loading,
+            scrubbing: scrub_ns >= 0,
+        },
+    ) {
+        let rate = plx_media::player::effective_playback_rate(ps);
+        clock::unix_ms()
+            .and_then(|now| plx_appkit::player_hud::model::projected_end_unix_seconds(
+                now, position_ns?, duration_ns?, rate,
+            ))
+            .and_then(clock::local_end_time)
+    } else {
+        None
+    };
     plx_appkit::player_hud::model::HudModel {
-        paused: plx_media::player::TX.paused.load(Relaxed),
-        scrub_ns: plx_media::player::TX.scrub_ns.load(Relaxed),
+        paused: viewer_paused,
+        marker_prefs: Default::default(),
+        playback_id: plx_media::route::playback_trace_generation(),
+        advancing,
+        seeking,
+        covered: false,
+        skip_progress: None,
+        is_episode,
+        end_time: projected_end_time,
+        scrub_ns,
         playpos_ns,
-        seek_display_ns: plx_media::player::seek_display_ns(),
-        duration_ns: plx_media::player::duration_ns(),
-        loading: plx_media::player::loading(ps),
+        seek_display_ns: plx_media::player::seek_display_ns(ps).unwrap_or(-1),
+        duration_ns: duration_ns.unwrap_or(0),
+        loading,
         sub_size: plx_media::route::subtitle_size(),
         sub_position: plx_media::route::subtitle_position(),
         sub_tone: plx_media::player::subtitle_tone(),
@@ -649,6 +711,35 @@ fn hud_model(
         bitmap_key: plx_media::player::active_bitmap_key(playpos_ns),
         bitmap_by_key: plx_media::player::bitmap_by_key,
     }
+}
+
+/// The frame publication phase: retained views (the native repair state is already on the session,
+/// copied by `poll_player_release`), then the player's input model.
+fn publish_product_frame(app: &mut App, was_player: bool) {
+    publish_frame(&mut app.bridge, &app.player.session, was_player,
+        app.adapters.player.backend_viewer_paused());
+    publish_player_model(app);
+}
+
+/// Frame-boundary runner inputs, captured before the event pump.
+fn begin_product_frame(app: &mut App) -> Frame {
+    app.bridge.publish_marker_preferences(clock::now());
+    let mut frame = Frame::begin(&app.player.session, app.bridge.metadata_view());
+    frame.ctrl = plx_appkit::player_hud::slot_with_preferences(&app.player.session,
+        app.bridge.metadata_view(), app.bridge.marker_preferences());
+    frame
+}
+
+/// Current transport/marker facts before the dispatcher's input/Tick, refreshed again for draw.
+fn publish_player_model(app: &mut App) {
+    let mut model = hud_model(&app.player.session, app.bridge.metadata_view(),
+        app.adapters.player.backend_viewer_paused().unwrap_or(false),
+        matches!(app.rec, super::recorder::Recplay::Off) && !app.bridge.is_controlled_replay()
+            // a HUD with no finish-time lane draws no estimate, so none is projected for it
+            && app.hud.as_ref().is_some_and(|hud| hud.compiled.declares_end_time()));
+    model.marker_prefs = app.bridge.marker_preferences();
+    model.covered = app.pages.surface_up();
+    if let Some(screen) = super::bridge::player_mut(&mut app.pages) { screen.set_model(model); }
 }
 
 /// **The `Rig`-delegated privileged primitives** (spec §15.2, D4). `Bridge`'s `Rig` impl
@@ -673,6 +764,20 @@ pub(crate) fn rig_clear_opaque_region() {
     plx_platform::tv::window::clear_opaque_region();
 }
 
+/// **Simulator only: the television's compositor, over the frame the straighten pass just made.** The
+/// decoded picture under the UI when `plxnative-simvideo` holds one, black otherwise
+/// ([`plx_gfx::gfx::draw_under`]'s straight-alpha mix either way). The pass has no simulator switch, so
+/// this is not optional on a bound frame: a shot of the straight buffer would be the pass's own
+/// intermediate picture.
+#[cfg(feature = "hostsim")]
+fn composite_plane_under() {
+    #[cfg(feature = "play-feed")]
+    if crate::app::adapters::hostsim::composite_under() {
+        return;
+    }
+    plx_gfx::gfx::draw_under_black();
+}
+
 /// One idle iteration's font-warming slice: a key pressed during it waits at most this long more
 /// than the idle poll already makes it wait.
 const FONT_WARM_SLICE_US: u64 = 2_000;
@@ -693,6 +798,8 @@ unsafe fn present_and_swap(
         }
         // the glyph cache's frame serial (phase 11, text.rs's hot window): a drawn frame
         plx_gfx::text::begin_frame();
+        // …and the straighten pass's ledger: nothing drawn yet, the surface not yet straight.
+        plx_gfx::gfx::straighten::frame_begin();
         // A finished underlay-field reduction is read HERE, before framebuffer 0 holds anything
         // of this frame — a read between the page and the surfaces splits its render pass.
         plx_gfx::gfx::field_frame_begin();
@@ -709,11 +816,24 @@ unsafe fn present_and_swap(
             crate::capture::tick(fr.now);
         }
         app.instr.mark(plx_base::diag::heartbeat::Phase::Capture); // capture
-        // `plxnative-simvideo`: the decoded picture goes UNDER the finished UI, as the television's
-        // compositor puts its video plane under ours — before the capture, so shots include it.
+        // **THE FRAME'S LAST DRAW over the bound video plane: premultiplied -> straight.** The
+        // television's compositor multiplies our surface by its alpha (`panel = ui.rgb * ui.a + video
+        // * (1 - ui.a)`) and the framebuffer holds premultiplied colour, so every translucent pixel
+        // would be darkened by its own alpha a second time; this divides it back out, in place, on a
+        // frame that drew anything (`gfx/straighten.rs` has the measurement, the buffer-age argument
+        // and the cost). Keyed on the plane's BIT, like the capture above and the opaque region: the
+        // bound trailer preview is as translucent as the player. It is after every read of the
+        // framebuffer the frame makes (the capture tick above, which skips this very frame) and before
+        // the swap and everything that follows it; nothing the loop does after it samples
+        // framebuffer 0 on the television (`video_plane_refuses` shuts every door past it).
+        plx_gfx::gfx::straighten::straighten_surface(app.player.video_plane_bound);
+        // `plxnative-simvideo`, and the simulator's stand-in for the compositor the pass feeds: a
+        // bound frame goes through the television's straight-alpha mix over the decoded picture, or
+        // over black with none, so a shot is the panel and not the straight buffer. Before the
+        // screenshot seam below, so shots include it.
         #[cfg(feature = "hostsim")]
-        if fr.player {
-            plx_media::player::sim_video::composite_under();
+        if app.player.video_plane_bound {
+            composite_plane_under();
         }
         // Before the swap, never after: the back buffer is undefined once presented.
         // A dump decides here whether this frame is written (`dev::framedump`); otherwise the
@@ -774,6 +894,8 @@ unsafe fn present_and_swap(
         app.glass.sources.borrow_mut().finish();
         // …and a queued underlay-field reduction has had one more drawn frame to finish in.
         plx_gfx::gfx::field_frame_end();
+        // …and a region texture no page asked for this frame goes back to the driver.
+        plx_gfx::gfx::region_frame_end();
         // …and a frame that captured the page leaves a fence the next frames wait on.
         plx_gfx::gfx::snapshot_frame_end();
         // …and a ground probe's queued copy is read back here, between frames, if it is done.
@@ -860,7 +982,7 @@ unsafe fn ingress_token(app: &mut App, fr: &mut Frame, token: &str) -> bool {
             return true;
         }
     }
-    let accepted = dispatch_remote_token(token, &app.player.session);
+    let accepted = dispatch_remote_token(token, &app.player.session, &app.adapters.player);
     if accepted && token_is_direct(token) { app.rec.input(super::recorder::enc_token(token)); }
     accepted
 }
@@ -1045,6 +1167,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // Outside the player guard below on purpose: this is the OS taking the screen from
         // whatever is on it, not a fact about playback.
         super::bridge::background(&mut app.pages);
+        app.ptr.sync_back_cursor(None, None);
         // The notification feed is a live socket the OS will not keep: cancel it at the first edge
         // that says the screen is going (idempotent on the second), reopened by DID foreground.
         app.bridge.notify_suspend();
@@ -1072,7 +1195,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // presence only governs the screen-local cleanup below, never resource suspension.
         if !plx_media::route::preview_request(&app.player.session)
             && (plx_media::route::play_pending()
-                || app.adapters.player.is_live()
+                || app.adapters.player.playback_needs_teardown(&app.player.session)
                 || plx_media::route::has_url(&app.player.session))
             && !app.player.lifecycle.awaiting_load()
         {
@@ -1148,6 +1271,12 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // ones that forward them to a screen's own `move_focus`/`key`, and the modal
         // panels and the CH▲/CH▼ pager, which still spell their own key tests.
         let key = classify(sym, wcode);
+        // LG can report its own pointer hide as a key-shaped SDL event. It is
+        // a notification, so it must not wake the HUD or spend Back's exit latch.
+        if key == Key::PointerHidden {
+            app.ptr.edge.stop();
+            return;
+        }
         if app.boot_initial.is_some() {
             let event = super::bridge::key_input(sym, wcode, state,
                 plx_machine::machine::Tick { ms: clock::now(), dt_us: 0 }, plx_machine::machine::Source::Sdl);
@@ -1237,13 +1366,21 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
             app.down_sym = sym;
             return;
         }
+        let viewer_paused = viewer_paused_for(&app.player.session, &app.adapters.player);
+        // The bare player samples its HUD in delivery order. The lab trigger is
+        // consumed here, so it keeps the loop's fresh-press bookkeeping.
+        let ordered_player_key = tree_owns_key && !app.pages.surface_up()
+            && matches!(app.route(), AppArg::Player) && !plx_platform::labcfg::is_trigger_key(sym, wcode);
         begin_fresh_press(&mut app.player.session,
             key,
             sym,
             wcode,
             app.last_input,
+            viewer_paused,
             &mut app.down_sym,
-            super::bridge::player_mut(&mut app.pages).map(|player| &mut player.hud),
+            if ordered_player_key { None } else {
+                super::bridge::player_mut(&mut app.pages).map(|player| &mut player.hud)
+            },
             &mut app.ptr,
             &mut app.ok_armed,
             &mut app.input.press,
@@ -1259,7 +1396,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // `continue`s on every key — and because a snapshot changes no app state, so
         // there is nothing for a later arm to have wanted first. Compiles to `false`
         // in every other build (`crate::lab::key_press`).
-        if crate::lab::key_press(sym, wcode, &app.player.session) {
+        if crate::lab::key_press(sym, wcode, &app.player.session, &app.adapters.player) {
             return;
         }
 
@@ -1297,6 +1434,8 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
         // it. Nothing is stranded by going to the television's Home — the question is
         // neither answered nor dismissed, and selecting the tile again comes back to it.
         if tree_owns_key {
+            // Ingress already resolved the driver's repeat-marked fresh press.
+            let state = if ordered_player_key { state & !0x100 } else { state };
             app.inputs.push(super::bridge::key_input(sym, wcode, state, tree_tick, plx_machine::machine::Source::Sdl));
             return;
         }
@@ -1383,7 +1522,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
             // above took the key; the row's press is the engine's, `PlayerScreen::row_pressed`.
             // The arm stays, empty, so OK keeps its place in front of the arms below.
         } else if matches!(key, Key::Pause) {
-            key_pause(&mut app.adapters.player, app.last_input, &mut app.pages);
+            key_pause(&mut app.player.session, &mut app.adapters.player, app.last_input, &mut app.pages);
         } else if matches!(key, Key::Play) {
             key_play(&mut app.player.session,
                 &mut app.adapters.player,
@@ -1398,7 +1537,8 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
             // ONE key, both directions. `key_play`/`key_pause` are each half of the
             // toggle, so this arm picks; off the player route `key_play` is what starts
             // playback, which is the right answer for a PLAYPAUSE press on a card.
-            if paused() || super::bridge::player(&app.pages).is_none() {
+            if viewer_paused_for(&app.player.session, &app.adapters.player)
+                || super::bridge::player(&app.pages).is_none() {
                 key_play(&mut app.player.session,
                     &mut app.adapters.player,
                     app.last_input,
@@ -1409,7 +1549,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
                     &mut app.bridge,
                 );
             } else {
-                key_pause(&mut app.adapters.player, app.last_input, &mut app.pages);
+                key_pause(&mut app.player.session, &mut app.adapters.player, app.last_input, &mut app.pages);
             }
         } else if matches!(key, Key::Exit) {
             // The remote's EXIT key — LG's checklist item 38 wants the app terminated,
@@ -1434,10 +1574,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
     } else if et == SDL_MOUSEMOTION {
         app.last_input = clock::now();
         app.ptr.last_motion = app.last_input;
-        if app.ptr.cur_hidden {
-            show_cursor_after_motion();
-        }
-        app.ptr.cur_hidden = false;
+        app.ptr.note_cursor_motion();
         let (mx, my) = ptr_xy(&app.ev);
         if app.boot_initial.is_none() {
             app.rec.input(super::recorder::enc_pointer("pointer", mx as i32, my as i32));
@@ -1511,12 +1648,7 @@ unsafe fn ingest_sdl_event_with_window(app: &mut App, fr: &mut Frame,
             let (cx, cy) = ptr_xy(&app.ev);
             app.pages.input.hit.top_at(cx, cy).is_some()
         };
-        let as_ok = super::input::click_is_ok(
-            app.ptr.dpad_mode,
-            app.ptr.mot_accum,
-            on_control,
-            unsafe { super::boot::cursor_is_transparent() },
-        );
+        let as_ok = app.ptr.click_is_ok(on_control, super::boot::cursor_is_transparent());
         if as_ok {
             app.ptr.ok_from_click = true;
             super::events::remote_synth_key_edge(SDLK_RETURN, 0, true);
@@ -1721,7 +1853,7 @@ fn park_playback(app: &mut App) {
     // The transport is read HERE, as the viewer sees it (a claim's presentation hold keeps a pause
     // that is the hold's loan, not the viewer's): the machine reads no global.
     let _ = app.player.lifecycle.step(
-        &ForegroundEvent::Park { saved_ns, viewer_paused: viewer_paused() },
+        &ForegroundEvent::Park { saved_ns, viewer_paused: viewer_paused_for(&app.player.session, &app.adapters.player) },
         &mut Vec::new(),
     );
     // The session is preserved for the foreground reload, so
@@ -1732,7 +1864,8 @@ fn park_playback(app: &mut App) {
         player.transport_reset(true);
     }
     close_player_overlays(&mut app.pages);
-    plx_media::player::suspend_bufferfeed(&mut app.player.session, &mut app.adapters.player);
+    super::bridge::close_player_sections(&mut app.pages);
+    plx_media::player::suspend_playback(&mut app.player.session, &mut app.adapters.player);
     // Also retire the resolve generation: its worker may finish after backgrounding,
     // including before the accepted start's Player page has ever mounted.
     plx_media::route::cancel_play(&mut app.player.session);
@@ -1745,8 +1878,9 @@ fn park_playback(app: &mut App) {
 /// dead pipeline refused every Play after it, so the only way back was closing the app. Not
 /// rebuilt at once: whatever took the decoder (the screensaver) may still hold it, and a Load it
 /// refuses ends on the failure read-out.
+#[cfg(feature = "play-feed")]
 fn park_on_decoder_release(app: &mut App) {
-    if !plx_media::player::take_decoder_revoked() {
+    if !plx_media::player::take_decoder_revoked(&mut app.player.session) {
         return;
     }
     if plx_media::route::preview_request(&app.player.session) {
@@ -1914,7 +2048,7 @@ fn link_session_stands(app: &App) -> bool {
     super::deeplink::session_stands(
         super::bridge::player(&app.pages).is_some(),
         app.player.lifecycle.awaiting_load(),
-        app.adapters.player.is_live(),
+        app.adapters.player.playback_needs_teardown(&app.player.session),
         plx_media::route::is_preview(&app.player.session),
     )
 }
@@ -1953,9 +2087,26 @@ fn pointer_on_bar(app: &App, x: f32, y: f32) -> bool {
 }
 
 pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
+        #[cfg(feature = "play-feed")]
         park_on_decoder_release(app);
-        if playback_may_run(app) {
-            if is_started() {
+        app.adapters.player.sync_request_metrics(&mut app.player.session);
+        // The subtitle registries' colour fact, delivered to the session's readout for the Subtitles
+        // menu to read (a field, not a registry): whichever backend plays.
+        plx_media::player::deliver_subtitle_ink(&mut app.player.session);
+        // FORK (RichiL10): an Off -> image subtitle pick's re-read from the playhead (`sub_reseek`).
+        plx_media::player::deliver_sub_reseek(&mut app.player.session, &mut app.adapters.player);
+        let foreground = playback_may_run(app);
+        let backend_at = app.adapters.player.backend_tick();
+        let _ = app.adapters.player.backend_set_foreground_at(&mut app.player.session, foreground, backend_at);
+        // A playback the server ended is retired whichever backend plays it; the Feed's `pump` opens
+        // with the same door.
+        #[cfg(feature = "play-uri")]
+        if foreground {
+            plx_media::player::retire_if_server_stopped(&mut app.player.session, &mut app.adapters.player);
+        }
+        #[cfg(feature = "play-feed")]
+        if foreground {
+            if is_started(&app.player.session) == Some(true) {
                 plx_media::player::pump(&mut app.player.session, &mut app.adapters.player, fr.now);
             }
             // Outside `is_started`: a refused preview landing or a stale machine has no engine,
@@ -1966,6 +2117,32 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
                 fr.now,
             );
         }
+        // dev: the URI-mode probe (`plxnative-uriprobe`, issue #1064) has no Engine to pump. Its
+        // driver steps the machine once a frame, here, so the plane question just below reads this
+        // frame's answer. Outside `is_started` too: a probe never sets it, and a session which ended
+        // by itself must still be released.
+        #[cfg(feature = "devtriggers")]
+        plx_media::player::uriprobe_drive::drive(&mut app.player.session, &mut app.adapters.player);
+        // Physical Load/prime evidence arrives after the feed pump. The persistent common
+        // owner then advances exact startup controls, including its first Play. URI has no
+        // Engine and is polled here on every frame as well.
+        let backend_at = app.adapters.player.backend_tick();
+        let _ = app.adapters.player.backend_poll_session_at(&mut app.player.session, backend_at);
+        #[cfg(feature = "play-uri")]
+        super::playback::drain_uri_track_fallbacks(&mut app.player.session,
+            &mut app.adapters.player, app.bridge.metadata_mut());
+        #[cfg(feature = "play-uri")]
+        if let Some(recovery) = app.adapters.player.take_released_uri_recovery() {
+            // The driver has proved this exact URI owner Released and the adapter has retired
+            // its reporter. Re-resolve the same source episode before generic report::tick can
+            // mistake a recoverable physical failure for a handled terminal error.
+            let _ = plx_media::route::retry_failed_uri_after_release(
+                &mut app.player.session, app.bridge.metadata_mut(), recovery.attempt,
+                recovery.offer_id, recovery.phase, recovery.known_position_ns,
+                recovery.viewer_paused);
+            app.player.session.clear_uri_recovery_pending(recovery.attempt);
+        }
+        app.adapters.player.observe_backend_condition(&app.player.session, foreground);
         // **The ONE place the Player machine is asked whether the hardware video plane is bound**
         // (spec §9), immediately after the pump that advances the ACB bind transaction and BEFORE
         // the container tree's frame, so the whole iteration reads one answer. Outside the
@@ -2006,6 +2183,7 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         } else if playback_may_run(app) {
             // An Original rollback no foreground machine owns (`start_original_trial_reload`'s
             // Load failed before an Engine existed): its landing reloads onto the restored HLS.
+            #[cfg(feature = "play-feed")]
             plx_media::player::drain_engineless_rollback(&mut app.player.session, &mut app.adapters.player);
         }
         if playback_may_run(app) {
@@ -2024,12 +2202,21 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         // so gating this on a started engine would silently miss the earliest and most certain
         // failure there is. It observes the value the HUD renders and reports only transitions,
         // so the steady-state cost is one atomic load.
-        plx_media::player::report::tick(&mut app.player.session);
+        let terminal_source = app.adapters.player.terminal_failure_source(&app.player.session);
+        plx_media::player::report::tick_with_source(&app.player.session, terminal_source);
+        if plx_media::player::state(&app.player.session)
+            == plx_media::player::PlaybackState::Error {
+            app.player.session.finish_metric_request(
+                plx_media::player::attempt_metrics::RequestOutcome::Failed(
+                    plx_media::player::backend::handled_failure(
+                        plx_media::player::error_now(&app.player.session).kind)));
+            app.adapters.player.sync_request_metrics(&mut app.player.session);
+        }
         // end-of-stream: the pipeline drained at the credits → hand off to Up Next when the
         // show has another episode queued and the Next episode preference is not Off, else leave
         // the player (back to the detail page or home, whichever is behind), instead of freezing
         // on the last frame.
-        if playback_may_run(app) && super::bridge::player(&app.pages).is_some() && plx_media::player::ended() {
+        if playback_may_run(app) && super::bridge::player(&app.pages).is_some() && plx_media::player::ended(&app.player.session) == Some(true) {
             let handed_off_to_up_next = finish_playback(&mut app.player,
                 &mut app.adapters.player,
                 &mut app.repause_at,
@@ -2043,9 +2230,9 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
             // even on a real exit — the return value is the only live signal for it this frame.
             crate::dev::scenarios::maybe_replay_after_eos(app, handed_off_to_up_next);
         } else if playback_may_run(app)
-            && plx_media::player::ended()
+            && plx_media::player::ended(&app.player.session) == Some(true)
             && super::content::off_route_orphan(
-                app.adapters.player.is_live(),
+                app.adapters.player.playback_needs_teardown(&app.player.session),
                 plx_media::route::is_preview(&app.player.session),
                 super::bridge::player(&app.pages).is_some(),
             )
@@ -2053,11 +2240,15 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
             // The same end with no player page to leave: nothing else would ever stop this
             // engine, and its reporter would keep posting the final position forever.
             log("EOS: stopping an off-route engine nothing owns");
-            plx_media::player::stop_bufferfeed(&mut app.player.session, &mut app.adapters.player);
+            app.player.session.finish_metric_request(
+                plx_media::player::attempt_metrics::RequestOutcome::Ended);
+            app.adapters.player.sync_request_metrics(&mut app.player.session);
+            plx_media::player::stop_playback(&mut app.player.session, &mut app.adapters.player);
         }
         // Up Next countdown elapsed → start the queued episode on its own. Beside the EOS
         // handoff so the whole auto-advance chain reads in one place.
         if playback_may_run(app)
+            && matches!(fr.ctrl, plx_appkit::player_hud::ControlSlot::UpNext(_))
             && super::bridge::player(&app.pages).is_some_and(|p| p.up_next.expired(fr.now))
         {
             if !play_up_next(&mut app.player.session,
@@ -2132,10 +2323,6 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         // `Tick` now — `step_scrub_hold`, formula for formula, and the debounce gone with
         // click-to-confirm (a key target waits for OK) — which is what makes the field have one
         // owner. Phase 12, PX-PLAYER.)
-        // A BACK-dismissed offer is gone for the rest of its SEGMENT even though `slot()` keeps
-        // resolving it from the playhead: resolve the latch here, once, before focus follows the
-        // row and before the bottom of the frame hands the page this slot.
-        fr.ctrl = resolve_offer_dismissal(app, fr.ctrl);
         follow_control_row(app, fr.ctrl, fr.now);
         // While the countdown runs, hold the HUD up — a timer nobody can see is a cut to the
         // next episode out of nowhere. `hud.dismissed` has to clear with it, not just the
@@ -2145,7 +2332,8 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         // re-dismiss it is the cancel's business, one line below — a dismissed HUD is focus
         // off the row.
         //
-        // …and that cancel is `up_next::countdown_may_run`, the ONE rule, applied here rather
+        // …and that cancel is `up_next::countdown_may_run`, applied here for the legacy clock
+        // and by the player screen for its five-presented-second automatic clock, rather
         // than at each key arm because every way of taking hold of the row (arrows, a click,
         // walking away to the tabs, opening a panel) ends up as a cursor position and a route
         // by the time this frame draws. Reading it as a steady state is what makes that true.
@@ -2159,9 +2347,12 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         // decides.
         // `bare` is the rule's third input and is the CONTAINER's answer now: "no panel is
         // up". It used to be `matches!(route, Route::Player { overlay: Overlay::None })`.
-        let bare = !app.pages.surface_up();
+        // …and a SECTION is the page's own state, not a surface (D7: the countdown cannot run behind an open one):
+        // with the ring on the row beside an inline page the tile is not drawn, so its clock must not run.
+        let section_up = super::bridge::player(&app.pages).is_some_and(|p| p.hud.sections.any());
+        let bare = !app.pages.surface_up() && !section_up;
         if matches!(app.route(), AppArg::Player) {
-            let paused_now = paused();
+            let paused_now = viewer_paused_for(&app.player.session, &app.adapters.player);
             let mut parked = false;
             if let Some(player) = super::bridge::player_mut(&mut app.pages) {
                 if player.up_next.armed() {
@@ -2173,7 +2364,7 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
                         player.hud.dismissed = false;
                         player.hud.extend(fr.now, HUD_LINGER_MS);
                     } else {
-                        player.up_next.cancel();
+                        player.decline_pair();
                     }
                 }
                 // when the HUD auto-hides, park focus back on the scrubber so the next reveal
@@ -2233,14 +2424,16 @@ pub(crate) unsafe fn playback_tick(app: &mut App, fr: &mut Frame) {
         // `frames()` counts real "frame presented" callbacks, so >= 1 means the target frame is
         // already composited — re-freezing then shows it with the shortest possible play-blip
         // (a paused load must briefly Play to decode the frame; buffer-feed has no preroll).
-        if resume_pend()
+        #[cfg(feature = "play-feed")]
+        if resume_pend(&app.player.session)
             && matches!(app.route(), AppArg::Player)
-            && plx_media::player::seek_preroll_active()
-            && seek_pending() < 0
-            && frames() >= 1
-            && playpos() + 15 * 1_000_000_000 >= app.repause_at
+            && plx_media::player::seek_preroll_active(&app.player.session)
+            && seek_pending(&app.player.session).is_none()
+            && frames(&app.player.session).is_some_and(|count| count >= 1)
+            && playpos(&app.player.session)
+                .is_some_and(|pos| pos + 15 * 1_000_000_000 >= app.repause_at)
         {
-            plx_media::player::finish_paused_seek(&mut app.adapters.player);
+            plx_media::player::finish_paused_seek(&mut app.player.session, &mut app.adapters.player);
         }
 }
 
@@ -2325,25 +2518,6 @@ pub(crate) unsafe fn land_results(app: &mut App, fr: &mut Frame) {
                     // (see the removed key/pointer arms above), so this deferred commit can never
                     // see either route.
                     // the transport's control row (discs or a stand-in)
-                    //
-                    // The Info card's own action column is the SURFACE's press, so it is asked
-                    // first and by identity rather than by a second `Route::Player` arm — the two
-                    // used to be two arms of one route, which reads as an ordering and compiles as
-                    // an unreachable branch.
-                    AppArg::Player
-                        if matches!(
-                            super::bridge::player_overlay_kind(&app.pages),
-                            Some(plx_screens::player::overlay::OverlayKind::Info)
-                        ) =>
-                    {
-                        commit_info_press(&mut app.player,
-                            &mut app.adapters.player,
-                            &mut app.repause_at,
-                            &mut app.refresh_hubs,
-                            &mut app.pages,
-                            &mut app.bridge,
-                        )
-                    }
                     AppArg::Player => activate_player_row(&mut app.player,
                         &mut app.adapters.player,
                         &mut app.repause_at,
@@ -2547,39 +2721,16 @@ fn loop_requests(app: &mut App) {
             // `(Frozen, Cached)` and never returns the page to `HostRender::Live` — the snapshot
             // survives the handover, which is what
             // `account_to_settings_never_unfreezes_the_host` pins.
-            plx_screens::registry::LoopReq::AccountSettings => {
-                super::bridge::open_settings(&mut app.pages);
+            plx_screens::registry::LoopReq::OpenSettings(page) => {
+                super::bridge::open_settings_at(&mut app.pages, page);
             }
             // `ps` is threaded rather than read from a global (lane D's lab gate: `player::diag`
             // has taken a `&PlaybackSession` since phase 9, and `lab::request_upload` with it).
             plx_screens::registry::LoopReq::AccountSendDiagnostics => {
-                crate::lab::request_upload("menu", &app.player.session);
+                crate::lab::request_upload("menu", &app.player.session, &app.adapters.player);
             }
         }
     }
-}
-
-/// **Turn the frame's raw `slot()` into what the viewer asked to see.** A BACK over an offer
-/// latches that segment in `HudState::dismissed_offer`; the slot is recomputed from the playhead
-/// every frame, so the latch has to be applied here — once, before focus follows the row and
-/// before the page is handed its slot for the frame.
-///
-/// Clearing `was_standin` is half of the operation: `follow_control_row` reads it as "a stand-in
-/// was under the ring last frame", and without this the dismissal would look like the segment
-/// ending under the ring and send the cursor to the scrubber. BACK dismissed an offer; it did not
-/// walk away from the row.
-fn resolve_offer_dismissal(
-    app: &mut App,
-    ctrl: plx_appkit::player_hud::ControlSlot,
-) -> plx_appkit::player_hud::ControlSlot {
-    let Some(player) = super::bridge::player_mut(&mut app.pages) else {
-        return ctrl;
-    };
-    let shown = player.hud.slot_after_dismissal(ctrl, &app.player.session);
-    if shown != ctrl {
-        player.hud.was_standin = false;
-    }
-    shown
 }
 
 /// Focus follows the control row's OCCUPANT, on both edges. Driven by slot identity
@@ -2627,7 +2778,7 @@ fn follow_control_row(app: &mut App, ctrl: plx_appkit::player_hud::ControlSlot, 
             player.hud.nav = HudNav::HOME;
             // The ring goes back to the SCRUBBER for the engine as much as for `nav`: `PlayerScreen::key_ok`
             // acts on the element the engine holds, so a stale seat on the stand-in's item (an enabled
-            // Previous / Restart on an episode, which reconcile leaves alone) made the next OK
+            // Previous on an episode, which reconcile leaves alone) made the next OK
             // press a disc where `main`'s `nav`-driven OK toggled pause. On a movie `main` did not
             // honour this contract either: reconcile moved the stale item to Subtitles and mirrored
             // it into `nav`, so OK opened that menu. Following the contract is the one deliberate
@@ -2739,7 +2890,8 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
         // panel is a surface now and the dispatcher ticks it, containers before pages, once per
         // frame: `PlayerOverlayScreen::step`'s `Tick` arm.)
         // Re-samples on its own 2 Hz hold; a no-op when the panel is off.
-        app.diagnostics.update(&app.player.session, fr.now);
+        app.diagnostics.update(&app.player.session, &app.adapters.player,
+            app.adapters.player.backend_viewer_paused(), fr.now);
         // …and the lab upload's toast, which expires on a clock rather than a spring.
         crate::lab::update(fr.now);
         #[cfg(feature = "threadcheck")]
@@ -2748,10 +2900,10 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
         // are stepped from its own `Tick` for the reason `HudMotion::step` gives — the row is
         // not drawn on every frame of the route, so a spring advanced in the draw would run at a
         // rate that depended on which panel was open. What the loop still owes the instance is
-        // this frame's ONE resolve of the control-row slot (`slot()`'s own doc: `playpos_ns` is
-        // written by LG's media thread and `player::pump` runs between the input handlers and
-        // the draw, so re-deriving it per call site let a keypress dispatch to a control the
-        // same frame then declined to draw).
+        // this frame's resolved control-row slot (`content_requests` re-resolves it after a
+        // dismissal; `slot()`'s own doc: `playpos_ns` is written by LG's media thread and
+        // `player::pump` runs between the input handlers and the draw, so re-deriving it per
+        // call site let a keypress dispatch to a control the same frame then declined to draw).
         if let Some(player) = super::bridge::player_mut(&mut app.pages) {
             player.slot = fr.ctrl;
         }
@@ -2780,32 +2932,55 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
                 }
                 // A cold resume's rebuild landed (`player::land_resume`): the Load the pending play
                 // was holding for starts now.
-                if let Some(outcome) = plx_media::player::land_resume(&mut app.player.session) {
+                if let Some(outcome) = plx_media::player::land_resume(&mut app.player.session, &mut app.adapters.player) {
                     plx_machine::idle::invalidate();
                     finish_landed_play(app, matches!(outcome, plx_media::player::ResumeOutcome::Prepared));
                 }
                 if let Some(r) = plx_media::route::pump_play(&mut app.player.session, app.bridge.metadata_mut()) {
                     plx_machine::idle::invalidate();
+                    // The resolved URI locator is an owned IO result. Install it against the
+                    // route ticket before the common start door chooses a physical backend.
+                    #[cfg(feature = "play-uri")]
+                    if let Some(offer) = r.uri_offer {
+                        let offer_id = offer.offer_id();
+                        if app.adapters.player.offer_qualified_uri(&mut app.player.session, offer).is_err() {
+                            if let Some(ticket) = r.route_start {
+                                let _ = plx_media::route::retry_declined_uri_source(
+                                    &mut app.player.session, app.bridge.metadata_mut(), ticket, offer_id);
+                            }
+                            return;
+                        }
+                        // This source owns its resume position in InitialPlayback. Feed's
+                        // begin_resume checks a Feed URL and would refuse a valid URI original.
+                        finish_landed_play(app, true);
+                        return;
+                    }
                     // A preview landing nobody is waiting for any more (the page halted it while
                     // the resolve was in flight) must not start an engine: nothing would track
                     // it, so nothing would stop it at its end or hand the engine to a later Play.
+                    #[cfg(feature = "play-feed")]
                     if plx_media::route::is_preview(&app.player.session)
                         && !plx_media::player::preview::expects_landing()
                     {
                         if let Some(transaction) = plx_media::route::pending_route_start() {
                             let _ = plx_media::route::reject_route_start_preparation(transaction);
                         }
-                        plx_media::player::stop_bufferfeed(&mut app.player.session, &mut app.adapters.player);
+                        app.player.session.finish_metric_request(
+                            plx_media::player::attempt_metrics::RequestOutcome::Failed(
+                                plx_media::player::backend::handled_failure(
+                                    plx_media::player::FailureKind::PreviewNotDirect)));
+                        app.adapters.player.sync_request_metrics(&mut app.player.session);
+                        plx_media::player::stop_playback(&mut app.player.session, &mut app.adapters.player);
                         plx_media::route::clear_preview(&mut app.player.session);
                         return;
                     }
                     // A transcode with a saved position rebuilds at that offset on a worker (`begin_resume`):
                     // the play stays pending, the spinner stays up, and the drain at the top of this landing
                     // starts the Load when the flight lands.
-                    match if r <= 0 {
+                    match if r.resume_ns <= 0 {
                         plx_media::player::ResumeStart::Settled(plx_media::player::ResumeOutcome::Prepared)
                     } else {
-                        plx_media::player::begin_resume(&mut app.player.session, r)
+                        plx_media::player::begin_resume(&mut app.player.session, &mut app.adapters.player, r.resume_ns)
                     } {
                         plx_media::player::ResumeStart::Pending => {}
                         plx_media::player::ResumeStart::Settled(outcome) => finish_landed_play(
@@ -2818,7 +2993,10 @@ pub(crate) unsafe fn update(app: &mut App, fr: &mut Frame) {
             // `pump_play` can install a refused `/decision` after the earlier report
             // observation but before this frame draws the Error screen. Observe again at that
             // exact publication boundary; latches make a healthy/no-change frame idempotent.
-            |app| plx_media::player::report::tick(&app.player.session),
+            |app| {
+                let terminal_source = app.adapters.player.terminal_failure_source(&app.player.session);
+                plx_media::player::report::tick_with_source(&app.player.session, terminal_source);
+            },
         );
         // Async detail load: install the worker's item into CURRENT. Route-unconditional for
         // the same reason as pump_play — play_item_now requests a detail from Home and flips
@@ -2931,12 +3109,13 @@ fn finish_landed_play(app: &mut App, resume_prepared: bool) {
     // A preview is the exception: the detail page stays mounted, and an off-route
     // engine is the feature, not a violation.
     if resume_prepared {
-        let outcome = plx_media::player::start_bufferfeed_tracked(
+        let outcome = plx_media::player::start_playback_tracked(
             &mut app.player.session,
             &mut app.adapters.player,
         );
         let started = app.player.session.jail_load_blocked || outcome.accepted();
         // Queued behind the previous object's `Unload`: not started yet, so not admitted yet.
+        #[cfg(feature = "play-feed")]
         let deferred = outcome == plx_media::player::BufferfeedStartOutcome::Deferred;
         let preview = plx_media::route::is_preview(&app.player.session);
         if started && !matches!(app.route(), AppArg::Player) && !preview {
@@ -2949,6 +3128,7 @@ fn finish_landed_play(app: &mut App, resume_prepared: bool) {
             // written for.
             super::bridge::show_page(&mut app.pages, AppArg::Player);
         }
+        #[cfg(feature = "play-feed")]
         if preview {
             // A host Load of 0 with the clock sink off is "no video path", not an
             // admitted slot. Counting it spends the cycle and the later failure
@@ -3036,15 +3216,10 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
                         // because `player::pump` republishes the state mid-iteration and this must
                         // be the post-pump value.
                         //
-                        // `transport` is the other per-frame fact the instance cannot resolve for
-                        // itself: the transport's MIDDLE is hidden behind an open Info card or
-                        // Chapters strip, and which panel is up is the container's answer.
+                        // An open Info card or Chapters strip is a SECTION, the page's own state, and
+                        // `PlayerScreen::middle_up` withholds the middle for it: no surface takes the
+                        // transport's picture any more, so there is no per-frame fact to hand the page.
                         let busy = plx_appkit::player_hud::busy(&app.player.session);
-                        let bare_middle = !matches!(
-                            super::bridge::player_overlay_kind(&app.pages),
-                            Some(plx_screens::player::overlay::OverlayKind::Info)
-                                | Some(plx_screens::player::overlay::OverlayKind::Chapters)
-                        );
                         // Both subtitle paths lift clear of the transport for the same reason and
                         // by the same test — an open track menu counts, since that is exactly when
                         // the user is reading the bottom of the screen. The Timing capsule is the
@@ -3053,7 +3228,6 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
                         let hud_policy = super::bridge::player_hud_policy(&app.pages);
                         if let Some(player) = super::bridge::player_mut(&mut app.pages) {
                             player.busy = busy;
-                            player.transport = bare_middle;
                             player.set_hud_policy(hud_policy);
                         }
                         // THE PAGE, and its panels: `Dispatcher::draw(.., true)` runs the page
@@ -3113,10 +3287,9 @@ pub(crate) unsafe fn draw(app: &mut App, fr: &mut Frame) -> (i32, i32, i32, i32)
                                 plx_gfx::gfx::frame_clear(plx_ui::theme::CLEAR_RGB.0, plx_ui::theme::CLEAR_RGB.1, plx_ui::theme::CLEAR_RGB.2);
                             }
                         };
-                        {
-                            let _declarations = plx_ui::frame::backdrop::discover(sources.clone());
-                            plx_base::diag::spans::span("disc", || page(Z::ALL));
-                        }
+                        plx_base::diag::spans::span("disc", || {
+                            plx_ui::frame::backdrop::discover_with(sources.clone(), || page(Z::ALL));
+                        });
                         sources.borrow_mut().resolve();
                         // `plxnative-framedrop` armed: which recorded draw invalidated a source.
                         // Empty (no allocation, no work) unarmed.
@@ -3370,7 +3543,8 @@ pub(crate) unsafe fn report(app: &mut App, fr: &mut Frame) {
                     focus: player.hud.nav.focus.0 as i32,
                     btn: player.hud.nav.btn,
                     tab: player.hud.nav.tab,
-                    visible: player.hud.visible(&app.player.session, app.last_input, paused()),
+                    visible: player.hud.visible(&app.player.session, app.last_input,
+                        viewer_paused_for(&app.player.session, &app.adapters.player)),
                 },
             )
         };
@@ -3468,21 +3642,27 @@ pub(crate) unsafe fn heartbeat(app: &mut App, fr: &mut Frame) {
                 super::adapters::poster::log_cache_stats();
             }
             // once/sec render heartbeat — greppable without reading the on-screen counter.
-            // The harness parses `loop=(\d+) route=(\w+)(?: overlay=(\w+))?` (tests/run.py), so
+            // The harness parses `loop=(\d+) route=(\w+)(?: overlay=([\w-]+))?` (tests/run.py), so
             // the player's overlay tag stays right after route= and worstframe= stays LAST.
             //
             // RENAMED 2026-08-01, and the old name was REUSED, so a log predating this reads
             // as the opposite of what it says: the field that used to be `FPS=` is now `loop=`,
             // and `fps=` now means what it always should have — frames actually presented,
             // previously `pres=`. An old `FPS=60` is a LOOP rate and says nothing about frames.
-            let ov = super::words::overlay_suffix(&app.pages, &app.route());
+            // …and an open HUD section's own word right after it (` section=info`): a section is the page's
+            // state, not a surface, so it never changes what ` overlay=` says (`words::section_word`).
+            let ov = format!(
+                "{}{}",
+                super::words::overlay_suffix(&app.pages, &app.route()),
+                super::words::section_suffix(&app.pages)
+            );
             // `pos=<s>` rides the heartbeat while frames are actually being presented: the
-            // same SHARED.playpos_ns the /:/timeline reporter posts, but at 1 Hz instead of
+            // same FEED_SHARED.playpos_ns the /:/timeline reporter posts, but at 1 Hz instead of
             // that reporter's 10s cadence. tests/run.py grades playback progress from this.
             // The cadence is the point: to OBSERVE a 15s climb through 10s samples you must
             // play ~30s, so the sparse signal was charging every case double its real floor.
             // Gated on is_playing() (not is_started()) — see that fn for the resume trap.
-            let pos_ns = playpos(); // one read — the test and the value must agree
+            let pos_ns = playpos(&app.player.session); // one read — the test and the value must agree
                                     // `play=<pm>` — MEDIA time advanced per WALL millisecond since the previous
                                     // heartbeat, in per mille. 1000 is the film running at speed; 670 is it crawling.
                                     //
@@ -3502,9 +3682,10 @@ pub(crate) unsafe fn heartbeat(app: &mut App, fr: &mut Frame) {
                                     // things a reader wants to see. Inventing a "that must be a seek" threshold would
                                     // be a constant nobody can derive, and the analysis side (`tests/run.py`'s
                                     // `playback_rate`) already splits legs on the discontinuity itself.
-            let playing = plx_media::player::is_playing(&app.player.session) && pos_ns > 0;
+            let playing_pos = pos_ns.filter(|pos| *pos > 0 &&
+                plx_media::player::is_playing(&app.player.session));
             let mut pos = String::new();
-            if playing {
+            if let Some(pos_ns) = playing_pos {
                 pos = format!(" pos={}s", pos_ns / 1_000_000_000);
                 if let Some((prev_ns, prev_ticks)) = app.play_prev {
                     let wall_ms = i64::from(fr.now.wrapping_sub(prev_ticks));
@@ -3514,7 +3695,7 @@ pub(crate) unsafe fn heartbeat(app: &mut App, fr: &mut Frame) {
                     }
                 }
             }
-            app.play_prev = if playing { Some((pos_ns, fr.now)) } else { None };
+            app.play_prev = playing_pos.map(|pos_ns| (pos_ns, fr.now));
             // `vtick=<n> vgap=<n>ms` — the media pipeline's own `FRAMEREADY` cadence, the only
             // field on this line that comes from the VIDEO plane's side of the house. Every
             // other number here describes the graphics plane: `fps=` counts our GL swaps and
@@ -3522,17 +3703,25 @@ pub(crate) unsafe fn heartbeat(app: &mut App, fr: &mut Frame) {
             // through playback that visibly stutters, because the decoded picture is
             // composited by the television on a surface we never touch.
             //
-            // **It is not a frame rate** — `player::vplane_take` says why, and the healthy
+            // **It is not a frame rate** — `player::vplane_since` says why, and the healthy
             // reading is 5 / 201 on every stream. Read it as liveness: `vtick=0` is a pipeline
             // that has stopped, and a steady 5 / 201 under a stutter report is the pipeline
-            // saying the fault is not in anything this process can reach. Drained here, so it
-            // must be taken every heartbeat while playing or the worst gap accumulates.
-            let vp = if plx_media::player::is_playing(&app.player.session) {
-                let (vtick, vgap) = plx_media::player::vplane_take();
+            // saying the fault is not in anything this process can reach. `vtick` differences two
+            // samples (`app.vpres_prev` is the last one), so it is per heartbeat whenever one is
+            // printed; `vgap` is the MEAN gap between those callbacks over the same line, so a hold
+            // (whose first callback afterwards posts the hold's length) reads as one spike line and
+            // the next line is healthy again.
+            #[cfg(feature = "play-feed")]
+            let vp = if app.player.session.attempt_view().backend()
+                == Some(plx_media::player::attempt_view::Backend::Feed)
+                && plx_media::player::is_playing(&app.player.session) {
+                let (vtick, vgap) = plx_media::player::vplane_since(&app.player.session, &mut app.vpres_prev);
                 format!(" vtick={vtick} vgap={vgap}ms")
             } else {
                 String::new()
             };
+            #[cfg(not(feature = "play-feed"))]
+            let vp = String::new();
             // `fps=<n>` — frames actually SWAPPED this second, which is what `plx_machine::idle` moves,
             // and the only field here that is a frame rate. `loop=` counts LOOP iterations: it
             // is the app's liveness signal and `pos=` is anchored to it, so it must not read 0
@@ -3596,31 +3785,33 @@ pub(crate) unsafe fn heartbeat(app: &mut App, fr: &mut Frame) {
 /// Whether [`shutdown`] quits SDL before the process ends. EVERY exit ends the process with `_exit`
 /// (`plx_base::process::exit_now`), never by returning into libc's `exit` (#1115); this is the one decision
 /// left in the teardown.
-pub(crate) fn quits_sdl(native_exit: plx_media::player::engine::NativeExit) -> bool {
+pub(crate) fn quits_sdl(native_exit: plx_media::player::NativeExit) -> bool {
     match native_exit {
-        plx_media::player::engine::NativeExit::Clean => true,
+        plx_media::player::NativeExit::Clean => true,
         // A native worker is still inside firmware: the display must not be torn down under it.
-        plx_media::player::engine::NativeExit::WorkerInFirmware => false,
+        plx_media::player::NativeExit::WorkerInFirmware => false,
     }
 }
 
-/// Teardown after the loop: abandon the pending report, stop the feed, wait for the stop
+/// Teardown after the loop: abandon the pending report, stop the active backend, wait for the stop
 /// scrobble, close the capture stream and the poster workers, quit SDL (unless a worker is still
 /// in firmware). The caller (`app::run_and_shutdown`) then ends the process with `_exit`.
 pub(crate) unsafe fn shutdown(
     ps: &mut plx_media::route::PlaybackSession,
     pa: &mut plx_media::player::adapter::PlayerAdapter,
 ) {
+    ps.finish_metric_request(plx_media::player::attempt_metrics::RequestOutcome::Cancelled);
+    pa.sync_request_metrics(ps);
     plx_media::player::report::abandon_pending(ps);
-    if is_started() {
-        plx_media::player::stop_bufferfeed(ps, pa);
+    if pa.playback_needs_teardown(ps) {
+        plx_media::player::stop_playback(ps, pa);
     }
     // The stop's `Unload` runs off-frame; the process must not exit inside it, nor with the
     // object it is releasing left undestroyed. The wait is bounded, and a worker still inside
     // firmware (an overdue `Unload`, or a timed-out Load's media thread) means the display must not
     // be torn down under it, and nothing may run the firmware libraries' destructors either: the
     // caller (`app::run_and_shutdown`) ends the process with `_exit`.
-    let native_exit = plx_media::player::engine::exit_native(pa);
+    let native_exit = plx_media::player::exit_native(ps, pa);
     // The stop scrobble is posted off-thread now, and this process is about to die with any
     // worker still running — so THIS is the one place its result has to be waited for, or the
     // resume point the user just earned is silently dropped. Same cost the old inline call
@@ -3712,7 +3903,7 @@ unsafe fn controlled_key_input(app: &mut App, event: plx_machine::machine::Input
     if matches!(event.kind, InputKind::Pointer{..}|InputKind::Click{..}|InputKind::Drag{..}) {
         app.last_input=event.at.ms;
         app.ptr.last_motion=event.at.ms;
-        app.ptr.cur_hidden=false;
+        app.ptr.note_cursor_motion();
         if matches!(event.kind,InputKind::Click{..}) { app.ptr.button_down=true; }
         plx_machine::idle::invalidate();
         app.inputs.push(event);
@@ -3740,20 +3931,22 @@ unsafe fn controlled_key_input(app: &mut App, event: plx_machine::machine::Input
         }
         _ => {
             app.last_input = event.at.ms;
+            let viewer_paused = viewer_paused_for(&app.player.session, &app.adapters.player);
             begin_fresh_press(&mut app.player.session, classify(sym, wcode), sym, wcode,
-                event.at.ms, &mut app.down_sym, None, &mut app.ptr, &mut app.ok_armed, &mut app.input.press);
+                event.at.ms, viewer_paused, &mut app.down_sym,
+                None, &mut app.ptr, &mut app.ok_armed, &mut app.input.press);
         }
     }
     app.inputs.push(event);
 }
 
-#[cfg(all(test, feature = "hostsim"))]
+#[cfg(all(test, feature = "hostsim", feature = "play-feed"))]
 mod lifecycle_regression_tests {
     use super::*;
 
     #[test]
     fn shutdown_quits_sdl_only_when_no_worker_is_in_firmware() {
-        use plx_media::player::engine::NativeExit;
+        use plx_media::player::NativeExit;
         assert!(!quits_sdl(NativeExit::WorkerInFirmware));
         assert!(quits_sdl(NativeExit::Clean));
     }
@@ -3774,31 +3967,37 @@ mod lifecycle_regression_tests {
         panic!("{reason}");
     }
 
-    /// `TX.paused` is a process-global and these lifecycle tests are serialized, so restore the
+    /// The Feed's own Pause: `FEED_TX.paused` is a process-global that outlives the rig's session.
+    fn feed_paused() -> bool {
+        plx_play_feed::shared::FEED_TX.paused.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `FEED_TX.paused` is a process-global and these lifecycle tests are serialized, so restore the
     /// previous value even when an assertion panics. The decoder-release park reads the clock
-    /// through `viewer_paused()`, which is `TX.paused` minus a claim hold's loan.
+    /// through `viewer_paused_for`, which reads the session's readout minus a claim hold's loan; the
+    /// readout is the rig's and goes with it, so what this guard saves is the Feed's global alone.
     struct TransportPaused(bool);
     impl TransportPaused {
         /// Capture the current value without changing it: declare it BEFORE the rig, so it drops
         /// AFTER the rig's stop has reset the transport.
         fn keep() -> Self {
-            Self(paused())
+            Self(feed_paused())
         }
         fn set(value: bool) -> Self {
-            let previous = paused();
-            set_paused(value);
+            let previous = feed_paused();
+            plx_play_feed::shared::FEED_TX.commit_paused(value);
             Self(previous)
         }
     }
     impl Drop for TransportPaused {
         fn drop(&mut self) {
-            set_paused(self.0);
+            plx_play_feed::shared::FEED_TX.commit_paused(self.0);
         }
     }
 
     // No boot, renderer or device: the real App/event/frame phases with Bridge's host rig.
     fn app() -> App {
-        plx_media::player::SHARED.reset_session();
+        plx_play_feed::ff_test_support::reset_session_for_test(&mut plx_media::player::reset_common_for_test);
         let mut app = App {
             last_input: Default::default(),
             loop_t: Default::default(),
@@ -3807,6 +4006,8 @@ mod lifecycle_regression_tests {
             #[cfg(feature = "devtools")]
             fps_shown: Default::default(),
             play_prev: None,
+            #[cfg(feature = "play-feed")]
+            vpres_prev: Default::default(),
             hud: None,
             dev_hud: Default::default(),
             running: Default::default(),
@@ -3818,9 +4019,7 @@ mod lifecycle_regression_tests {
             diagnostics: Default::default(),
             player: plx_media::player::machine::Player::new(),
             adapters: Adapters {
-                player: plx_media::player::adapter::PlayerAdapter::new(unsafe {
-                    plx_base::task::MainThread::assume()
-                }),
+                player: crate::app::adapters::backends::test_adapter(),
             },
             repause_at: -1,
             decoder_parked: false,
@@ -3875,6 +4074,7 @@ mod lifecycle_regression_tests {
                 acct_rest: Default::default(),
                 shots: Default::default(),
                 auto_tried: Default::default(),
+                playurl_armed: Default::default(),
                 replay_left: Default::default(),
                 grid_tried: Default::default(),
                 settings_tried: Default::default(),
@@ -4042,9 +4242,9 @@ mod lifecycle_regression_tests {
         assert!(app.route() == AppArg::Watchlist);
         let instance = app.pages.nav.top_page().and_then(|e| e.inst.as_ref()).map(|i| i.id).expect("the page is mounted");
         let hex = [0x5d, 0x77, 0x6b, 0x1d, 0x96, 0xb6, 0x55, 0x00, 0x1f, 0x2a, 0x9c, 0x3e];
-        let fr = Frame::begin(&app.player.session, app.bridge.metadata_view());
+        let mut fr = Frame::begin(&app.player.session, app.bridge.metadata_view());
         app.bridge.push_watchlist_req_for_test(MachineId::Instance(instance), WatchlistOut::OpenCatalog("plex://movie/not-a-hex".into()));
-        content_requests(&mut app, &fr);
+        content_requests(&mut app, &mut fr);
         for i in 40..80 {
             frame(&mut app, i * 16);
         }
@@ -4053,7 +4253,7 @@ mod lifecycle_regression_tests {
             MachineId::Instance(instance),
             WatchlistOut::OpenCatalog("plex://movie/5d776b1d96b655001f2a9c3e".into()),
         );
-        content_requests(&mut app, &fr);
+        content_requests(&mut app, &mut fr);
         for i in 80..140 {
             frame(&mut app, i * 16);
         }
@@ -4079,7 +4279,7 @@ mod lifecycle_regression_tests {
                 fr.now = *t;
                 let inputs = if n == 0 { keys.clone() } else { vec![] };
                 super::super::bridge::frame(&mut app.pages, &mut app.bridge, Tick { ms: *t, dt_us: 16_000 }, inputs);
-                content_requests(app, &fr);
+                content_requests(app, &mut fr);
                 loop_requests(app);
             }
         };
@@ -4131,7 +4331,7 @@ mod lifecycle_regression_tests {
                     fr.now = *t;
                     let inputs = if n == 0 { keys.clone() } else { vec![] };
                     super::super::bridge::frame(&mut app.pages, &mut app.bridge, Tick { ms: *t, dt_us: 16_000 }, inputs);
-                    content_requests(app, &fr);
+                    content_requests(app, &mut fr);
                     loop_requests(app);
                 }
             };
@@ -4393,7 +4593,12 @@ mod lifecycle_regression_tests {
         app.pages.input.hit.fill(vec![Stop { key, rect, rest_rect: rect, clip: Rect::FULL,
             hover: Hover::Ignore, activate: Activate::Direct }]);
         app.pages.input.hit.swap();
-        plx_media::player::SHARED.duration_ns.store(100_000_000_000, Ordering::Relaxed);
+        publish_feed_fixture_facts(&mut app.player.session, |facts| {
+            facts.duration_ns = Some(100_000_000_000);
+            facts.position_ns = Some(0);
+        });
+        super::publish_frame(&mut app.bridge, &app.player.session, true,
+            app.adapters.player.backend_viewer_paused());
         for (index, input) in std::mem::take(&mut app.inputs).into_iter().enumerate() {
             super::super::bridge::frame(&mut app.pages, &mut app.bridge,
                 Tick { ms: 1_000 + index as u32 * 500, dt_us: 16_000 }, vec![input]);
@@ -4478,88 +4683,73 @@ mod lifecycle_regression_tests {
             "the row under the pointer glides to show more on the right: {pans:?}");
     }
 
-    /// **The glide stops on the top bar's buttons and goes on off them, through the real loop**
-    /// with Home's bar presented in the hit map, a pointer resting
-    /// on a tab sends no glide, and moved off it, still at the edge, the page glides again.
+    /// **The top bar's buttons stand clear of the 54 px edge band**, so the glide never has a bar
+    /// button to stop on in the band: Home's bar presented in the hit map reaches no higher than the
+    /// band's bottom edge (at 80 px a tab's top sat inside the band, which is what the glide's
+    /// "stops on a bar button and goes on off it" rule was for; that rule stays for a taller bar).
     #[test]
-    fn the_edge_glide_stops_on_a_bar_button_and_goes_on_off_it_through_the_real_loop() {
+    fn the_top_bars_buttons_stand_clear_of_the_edge_band() {
         let _serial=plx_base::testlock::serial();
         let mut app=app();
         super::super::bridge::nav_root(&mut app.pages, AppArg::Home);
         frame(&mut app,0);
         app.pages.present_bar_stops(&app.bridge);
         let band=super::super::input::EDGE_BAND;
-        let tab=app.pages.input.hit.front().iter()
-            .find(|stop| stop.key.elem >= plx_ui::dispatch::STRIP_BASE && stop.rect.y < band - 10.0)
-            .map(|stop| stop.rect).expect("premise: the bar has a button reaching into the top band");
-        // a height inside both the band and the button
-        let row=(tab.y.max(0.0) + band) / 2.0;
-        let off=(5..1900).step_by(5).map(|x| x as f32)
-            .find(|&x| app.pages.input.hit.top_at(x, row).is_none()).expect("premise: the band has room off the buttons");
-        let mut t=1_000u32;
-        let mut glide=|app: &mut App, x: f32, y: f32| {
-            app.ev=[0;128];
-            app.ev[20..24].copy_from_slice(&(x as i32).to_ne_bytes());
-            app.ev[24..28].copy_from_slice(&(y as i32).to_ne_bytes());
-            let mut fr=Frame::begin(&app.player.session, app.bridge.metadata_view());
-            event(app,&mut fr,SDL_MOUSEMOTION);
-            app.inputs.retain(|e| matches!(e.kind, plx_machine::machine::InputKind::Wheel { .. }));
-            let mut wheels=0;
-            for _ in 0..60 {
-                t+=16;
-                let mut fr=Frame::begin(&app.player.session, app.bridge.metadata_view());
-                fr.now=t;
-                unsafe { playback_tick(app,&mut fr); }
-                wheels+=app.inputs.drain(..).filter(|e| matches!(e.kind, plx_machine::machine::InputKind::Wheel { .. })).count();
-            }
-            wheels
-        };
-        assert!(glide(&mut app, off, row) > 30, "off the buttons, at the edge, the page glides");
-        assert_eq!(glide(&mut app, tab.cx(), row), 0, "on a bar button the glide stops");
-        assert!(glide(&mut app, off, row) > 30, "off it again the glide goes on");
+        let bar: Vec<_> = app.pages.input.hit.front().iter()
+            .filter(|stop| stop.key.elem >= plx_ui::dispatch::STRIP_BASE).map(|stop| stop.rect).collect();
+        assert!(!bar.is_empty(), "premise: the bar is in the hit map");
+        assert!(bar.iter().all(|r| r.y >= band), "a bar button reaches into the {band} px band: {bar:?}");
     }
 
-    /// **The HUD's per-frame snapshot carries each global its presentation used to read itself**
-    /// (`hud_model`, the one place they are sampled). Every field is set to a value of its own and
-    /// read back, so a field wired to the wrong global, or left at its idle default, reads wrong.
+    /// The HUD samples addressed attempt clock facts and the viewer's control settings once per
+    /// frame. Distinct values catch swapped fields and an accidental feed-global fallback.
     #[test]
-    fn the_hud_model_samples_each_global_the_draw_used_to_read() {
+    fn the_hud_model_samples_attempt_facts_and_viewer_controls() {
         use std::sync::atomic::Ordering::Relaxed;
         let _serial = plx_base::testlock::serial();
-        let app = app();
+        let mut app = app();
         use plx_plex::plex::session::{SubtitlePosition, SubtitleSize, SubtitleTone};
-        let _paused = TransportPaused::set(true);
+        let _paused = TransportPaused::set(false);
         let (size, position, tone) =
             (plx_media::route::subtitle_size(), plx_media::route::subtitle_position(), plx_media::player::subtitle_tone());
-        let state = plx_media::player::swap_state_for_test(plx_media::player::PlaybackState::Buffering);
+        plx_media::player::swap_state_for_test(&mut app.player.session, plx_media::player::PlaybackState::Buffering);
         plx_media::route::restore_subtitle_size(SubtitleSize::Large);
         plx_media::route::restore_subtitle_position(SubtitlePosition::High);
         plx_media::player::restore_subtitle_tone(SubtitleTone::Charcoal);
         let (tx, shared) = (&plx_media::player::TX, &plx_media::player::SHARED);
-        let before = (
-            tx.scrub_ns.load(Relaxed),
-            shared.playpos_ns.load(Relaxed),
-            shared.seek_display_ns.load(Relaxed),
-            shared.duration_ns.load(Relaxed),
-            shared.desired_sub_idx.load(Relaxed),
-        );
+        let before = (tx.scrub_ns.load(Relaxed), shared.desired_sub_idx.load(Relaxed));
         tx.scrub_ns.store(42_000_000_000, Relaxed);
-        shared.playpos_ns.store(7_000_000_000, Relaxed);
-        shared.seek_display_ns.store(9_000_000_000, Relaxed);
-        shared.duration_ns.store(100_000_000_000, Relaxed);
         shared.desired_sub_idx.store(3, Relaxed);
-        let model = hud_model(&app.player.session, app.bridge.metadata_view());
+        let attempt = plx_media::route::RouteStartAttempt::fixture();
+        app.player.session.begin_attempt_view(attempt, plx_media::player::attempt_view::Backend::Feed);
+        assert!(app.player.session.ingest_attempt_facts(attempt, plx_media::player::attempt_view::Backend::Feed, plx_media::player::attempt_view::AttemptFacts {
+            position_ns: Some(7_000_000_000),
+            duration_ns: Some(100_000_000_000), ..Default::default()
+        }));
+        // The Feed's seek display target is the readout's (`PlayerReadout`), not an attempt fact: it
+        // is delivered as the events a LANDED seek produces (the request, the feed's landed epoch,
+        // the pump's take), which leaves the Buffering state above in place with the target held.
+        {
+            use plx_media::player::readout::ReadoutEvent;
+            let session = &mut app.player.session;
+            session.step_readout(ReadoutEvent::SeekRequested { target_ns: 9_000_000_000, display_ns: 9_000_000_000 });
+            let mut raw = *session.readout().raw();
+            raw.seek_landed_epoch = session.readout().seek_epoch();
+            session.step_readout(ReadoutEvent::FactsIngested(raw));
+            session.step_readout(ReadoutEvent::SeekTaken);
+        }
+        // A projected attempt alone does not install a common backend runner.
+        // Supply the viewer goal explicitly, opposite to the idle physical mailbox.
+        let mut model = hud_model(&app.player.session, app.bridge.metadata_view(), true, false);
+        model.marker_prefs = app.bridge.marker_preferences();
+        model.covered = app.pages.surface_up();
         // restore before grading: a failed assertion must not leak a scrub target into the next test
-        plx_media::player::restore_state_for_test(state);
         plx_media::route::restore_subtitle_size(size);
         plx_media::route::restore_subtitle_position(position);
         plx_media::player::restore_subtitle_tone(tone);
         tx.scrub_ns.store(before.0, Relaxed);
-        shared.playpos_ns.store(before.1, Relaxed);
-        shared.seek_display_ns.store(before.2, Relaxed);
-        shared.duration_ns.store(before.3, Relaxed);
-        shared.desired_sub_idx.store(before.4, Relaxed);
-        assert!(model.paused, "TX.paused");
+        shared.desired_sub_idx.store(before.1, Relaxed);
+        assert!(model.paused, "the common viewer pause goal");
         assert_eq!(model.scrub_ns, 42_000_000_000, "TX.scrub_ns");
         assert_eq!(model.playpos_ns, 7_000_000_000, "playpos_ns()");
         assert_eq!(model.seek_display_ns, 9_000_000_000, "seek_display_ns()");
@@ -4595,44 +4785,54 @@ mod lifecycle_regression_tests {
         assert_eq!(app.pages.focus().map(|k| k.elem), Some(ELEM_TAB_BASE), "…for the tab the pin named");
     }
 
-    /// The BACK latch is resolved before the page is handed the frame's slot. A stand-in that is
-    /// still under the playhead would otherwise reappear on the very next frame, and
-    /// `was_standin` would make its disappearance look like a segment ending under the ring.
+    /// **BACK over an offer swaps the discs in on the frame that took it.** The frame's slot is
+    /// sampled before the dispatcher runs, so the page asks the metadata store to retire the
+    /// segment and the loop re-resolves the row after draining that request. Without the re-resolve
+    /// the offer would be handed back to the page once more; without the store the next frame's
+    /// `slot()` would offer it again. Both are asserted here, on a mounted player whose slot the
+    /// REAL `player_hud::slot` produced.
     #[test]
-    fn a_dismissed_offer_resolves_to_the_discs_before_the_page_is_handed_the_slot() {
-        use plx_appkit::player_hud::{ControlSlot, Controls};
-        use plx_data::metadata::{Marker, MarkerKind};
+    fn back_over_an_offer_swaps_in_the_discs_on_the_same_frame() {
+        use plx_appkit::player_hud::{control_elem, geometry::GROUP_ROW, ControlSlot};
         let _serial = plx_base::testlock::serial();
-        let mut app = app();
-        super::super::bridge::nav_push(&mut app.pages, AppArg::Player);
-        frame(&mut app, 16);
-        let intro = Marker {
-            kind: MarkerKind::Intro,
-            start_ms: 1_000,
-            end_ms: 60_000,
-            final_seg: false,
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED back_over_an_offer_swaps_in_the_discs_on_the_same_frame: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
         };
-        let skip = plx_appkit::player_hud::slot_for(
-            Some(intro),
-            false,
-            plx_media::route::NextEpisodeMode::Countdown,
-        );
+        let mut t = playing_inside_final_credits(&mut rig);
         {
-            let player = super::super::bridge::player_mut(&mut app.pages).expect("the player page is mounted");
-            player.hud.dismissed_offer = Some((MarkerKind::Intro, intro.start_ms));
-            player.hud.was_standin = true;
-            player.hud.nav.focus = plx_appkit::player_hud::geometry::GROUP_ROW;
+            let player = super::super::bridge::player_mut(&mut rig.app.pages).expect("the player page is mounted");
+            assert!(matches!(player.slot, ControlSlot::UpNext(_)), "the credits offer is up");
+            assert_eq!(player.hud.nav.focus, GROUP_ROW, "the offer parked the ring on the row");
+            player.hud.extend(t, HUD_LINGER_MS);
         }
-        let shown = resolve_offer_dismissal(&mut app, skip);
+        let back = back_key(t);
+        step(&mut rig.app, &mut t, vec![back]);
+        let player = super::super::bridge::player(&rig.app.pages).expect("the player page is mounted");
         assert!(
-            matches!(shown, ControlSlot::Discs(Controls::NONE)),
-            "the dismissed offer resolves to the discs, with their live controls"
+            matches!(player.slot, ControlSlot::Discs(_)),
+            "the frame that took BACK draws the discs, not the offer it just dismissed"
         );
-        let player = super::super::bridge::player(&app.pages).expect("the player page is mounted");
-        assert!(!player.hud.was_standin, "the stand-in edge is spent, not mistaken for a departure");
-
-        let off = resolve_offer_dismissal(&mut app, ControlSlot::Discs(Controls::NONE));
-        assert!(matches!(off, ControlSlot::Discs(_)), "a plain row is untouched");
+        assert_eq!(player.hud.nav.btn, player.row_primary(), "the cursor is on a real disc");
+        let primary = player.row_primary();
+        // The app's re-seat is a delivery, drained at the top of the next frame — before any key
+        // that frame can be read. No press can land between these two frames.
+        step(&mut rig.app, &mut t, vec![]);
+        assert_eq!(
+            rig.app.pages.focus().map(|k| k.elem),
+            Some(control_elem(primary)),
+            "the FocusEngine followed the cursor, so OK presses what is drawn"
+        );
+        assert!(
+            plx_media::player::is_playing(&rig.app.player.session),
+            "the rig is still Playing, so a Discs row below can only come from the store"
+        );
+        let fr = Frame::begin(&rig.app.player.session, rig.app.bridge.metadata_view());
+        assert!(
+            fr.ctrl.is_discs(),
+            "the segment is retired in the store, so the next frame's row is the discs, not the offer again"
+        );
     }
 
     /// Offer `standin` on a mounted player, let the offer seat the engine, retire it for `discs`,
@@ -4688,14 +4888,14 @@ mod lifecycle_regression_tests {
         use plx_data::metadata::{Marker, MarkerKind};
         let _serial = plx_base::testlock::serial();
         let marker = Marker { kind: MarkerKind::Intro, start_ms: 0, end_ms: 60_000, final_seg: false };
-        let skip = ControlSlot::Skip(Prompt { marker, kind: MarkerKind::Intro, action: SkipAction::Seek(60_000_000_000) });
+        let skip = ControlSlot::Skip(Prompt { marker, kind: MarkerKind::Intro, action: SkipAction::Seek(60_000_000_000), automatic: false });
         let (focus, engine, reqs) = depart_and_press_ok(skip, ControlSlot::Discs(Controls::NONE));
         assert_eq!(focus, GROUP_SCRUB, "nav");
         assert_eq!(engine, Some(ELEM_SCRUB), "the engine");
         assert_eq!(reqs, vec![plx_screens::registry::PlayerReq::Transport(None)], "OK toggles play");
     }
 
-    /// The same on an EPISODE, where the first disc (Previous / Restart) IS enabled, so the engine's
+    /// The same on an EPISODE, where the first disc (Previous) IS enabled, so the engine's
     /// reconcile has nothing to move: before the departure re-seated the engine, the ring said
     /// "scrubber" while the engine held that disc, and OK restarted the episode.
     #[test]
@@ -4704,7 +4904,7 @@ mod lifecycle_regression_tests {
         use plx_data::metadata::{Marker, MarkerKind};
         let _serial = plx_base::testlock::serial();
         let credits = Marker { kind: MarkerKind::Credits, start_ms: 0, end_ms: 60_000, final_seg: true };
-        let discs = ControlSlot::Discs(Controls::for_item(true, true, true, true));
+        let discs = ControlSlot::Discs(Controls::for_item(true, true, true));
         assert!(discs.enabled(plx_appkit::player_hud::BTN_PREVIOUS), "the fixture: the first disc is live");
         let (focus, engine, reqs) = depart_and_press_ok(ControlSlot::UpNext(credits), discs);
         assert_eq!(focus, GROUP_SCRUB, "nav");
@@ -4765,37 +4965,156 @@ mod lifecycle_regression_tests {
         }
     }
 
-    /// The media globals the performer's seeks write, set for one test and put back after it, so a
-    /// failed assertion does not leak a seek target into the next test.
+    /// **More mounts with the rows its package folds, and a row that opens something closes More first.** The app
+    /// seeds the mount from the player page's compiled package and this frame's predicates
+    /// (`seed_menu_anchor`): classic's More lists no folded row, and a package that places only `open_more` lists
+    /// the commands the playing item can use (here an item with no neighbours, chapters or page: the track menu and
+    /// From Beginning). OK on the track-menu row dismisses More and presents the track menu on its Subtitles tab,
+    /// through the same performer a placed Subtitles disc reaches; the next More is mounted without them.
+    #[test]
+    fn more_lists_its_packages_folded_rows_and_a_row_that_opens_something_closes_it_first() {
+        use plx_appkit::more_menu::{Action, MoreRow};
+        use plx_appkit::player_hud::command::{HudCommand, MorePage, TrackTab};
+        use plx_screens::player::overlay::{OverlayKind, Panel};
+        use plx_ui::form::FormId;
+        let _serial = plx_base::testlock::serial();
+        let hud_keys = |app: &mut App| -> Vec<u32> {
+            let overlay = super::super::bridge::player_overlay_mut(&mut app.pages).expect("More is up");
+            let Panel::More(menu) = overlay.panel() else { panic!("More") };
+            menu.keys().into_iter().filter(|k| (30..=43).contains(k)).collect()
+        };
+        let open_more = |app: &mut App, now| {
+            super::playback::perform_hud_command(
+                HudCommand::OpenMore(MorePage::Root),
+                &mut app.player,
+                &mut app.adapters.player,
+                &mut app.repause_at,
+                now,
+                &mut app.refresh_hubs,
+                &mut app.pages,
+                &mut app.bridge,
+            );
+            for later in [now + 16, now + 32, now + 48, now + 64] {
+                frame(app, later);
+            }
+        };
+        // classic folds nothing
+        let mut app = self::app();
+        super::super::bridge::nav_push(&mut app.pages, AppArg::Player);
+        frame(&mut app, 16);
+        open_more(&mut app, 100);
+        assert_eq!(hud_keys(&mut app), Vec::<u32>::new(), "classic's More lists no folded row");
+
+        // a package that places only `open_more`
+        let minimal = plx_appkit::player_hud::loaded::load(
+            include_bytes!("../../appkit/src/hud_format/fixtures/minimal.plxhud"),
+            "0.0.0-test",
+            plx_platform::i18n::english(),
+            &plx_ui::fixture::FixtureMeasure,
+        )
+        .expect("the minimal fixture loads")
+        .compiled;
+        let mut app = self::app();
+        app.bridge.seed_player_compiled(minimal);
+        super::super::bridge::nav_push(&mut app.pages, AppArg::Player);
+        frame(&mut app, 16);
+        open_more(&mut app, 100);
+        let tracks = Action::Hud(HudCommand::OpenTracks(TrackTab::Subtitles));
+        let begin = Action::Hud(HudCommand::FromBeginning);
+        assert_eq!(hud_keys(&mut app), vec![tracks.key().0, begin.key().0], "the rows the idle item can use, in the compiler's order");
+
+        // OK on the track-menu row: More closes, the track menu opens on Subtitles
+        let key = MoreRow::Act(tracks).key().0;
+        let plx_machine::machine::InputOwner::Entry(entry) = app.pages.nav.input_owner().expect("More owns input") else { panic!("an entry") };
+        let instance = app.pages.nav.entry(entry).and_then(|e| e.inst.as_ref()).map(|i| i.id).expect("More's instance");
+        let page = plx_machine::machine::MachineId::Instance(instance);
+        app.pages.emit(page, plx_machine::machine::Fx::Deliver(page, plx_machine::machine::Delivery::Screen(plx_ui::screen::ScreenEvent::Activate(key))));
+        frame(&mut app, 200);
+        let reqs = app.bridge.take_player_reqs();
+        let asked: Vec<_> = reqs.iter().filter(|r| !matches!(r, plx_screens::registry::PlayerReq::ExtendHud(_))).collect();
+        assert_eq!(asked, [&plx_screens::registry::PlayerReq::Command(HudCommand::OpenTracks(TrackTab::Subtitles))], "the one performer is asked");
+        assert_eq!(super::super::bridge::player_overlay_kind(&app.pages), None, "More is closing before the command runs");
+        player_requests(
+            &mut app.player,
+            &mut app.adapters.player,
+            &mut app.repause_at,
+            reqs,
+            216,
+            &mut app.refresh_hubs,
+            &mut app.pages,
+            &mut app.bridge,
+            &mut app.ok_armed,
+            &mut app.input.press,
+        );
+        for later in [232, 248, 264, 280, 296] {
+            frame(&mut app, later);
+        }
+        assert_eq!(
+            super::super::bridge::player_overlay_kind(&app.pages),
+            Some(OverlayKind::Tracks { tab: 1 }),
+            "More closed and the track menu is the panel that owns input"
+        );
+    }
+
+    /// Publish one addressed Feed readout through the same session owner the UI reads. A fixture
+    /// with no Engine uses the route's test attempt identity; a live rig keeps its claimed one.
+    fn publish_feed_fixture_facts(
+        ps: &mut plx_media::route::PlaybackSession,
+        update: impl FnOnce(&mut plx_media::player::attempt_view::AttemptFacts),
+    ) {
+        use plx_media::player::attempt_view::Backend;
+        let attempt = if let Some(attempt) = ps.attempt_view().attempt() {
+            assert_eq!(ps.attempt_view().backend(), Some(Backend::Feed));
+            attempt
+        } else {
+            let attempt = plx_media::route::RouteStartAttempt::fixture();
+            ps.begin_attempt_view(attempt, Backend::Feed);
+            attempt
+        };
+        let mut facts = *ps.attempt_view().facts();
+        update(&mut facts);
+        assert!(ps.ingest_attempt_facts(attempt, Backend::Feed, facts));
+    }
+
+    /// Deliver the Feed's end of stream to `ps`, as the pump does (`ReadoutEvent::StreamEnded`).
+    /// `player::ended` reads the readout only when the session's attempt view is a Feed attempt, so
+    /// the fixture's attempt is installed first when no engine claimed one (the update changes no
+    /// fact): without it the end would be read from the attempt's facts and never seen.
+    fn deliver_stream_end(ps: &mut plx_media::route::PlaybackSession) {
+        publish_feed_fixture_facts(ps, |_| {});
+        ps.step_readout(plx_media::player::readout::ReadoutEvent::StreamEnded);
+    }
+
+    /// The Feed seek mailbox the performer's seeks write, restored even after an assertion.
     struct SeekGlobals {
-        saved: [i64; 5],
+        saved: [i64; 3],
     }
     impl SeekGlobals {
-        fn set(playpos_ns: i64, duration_ns: i64) -> Self {
+        fn set(app: &mut App, playpos_ns: i64, duration_ns: i64) -> Self {
             use std::sync::atomic::Ordering::Relaxed;
-            let (shared, tx) = (&plx_media::player::SHARED, &plx_media::player::TX);
+            publish_feed_fixture_facts(&mut app.player.session, |facts| {
+                facts.position_ns = Some(playpos_ns);
+                facts.duration_ns = Some(duration_ns);
+            });
+            let (shared, feed, tx) = (&plx_play_feed::shared::FEED_SHARED, &plx_play_feed::shared::FEED_TX, &plx_media::player::TX);
             let saved = [
-                shared.playpos_ns.swap(playpos_ns, Relaxed),
-                shared.duration_ns.swap(duration_ns, Relaxed),
                 shared.seek_display_ns.swap(-1, Relaxed),
-                tx.seek_to_ns.swap(-1, Relaxed),
+                feed.seek_to_ns.swap(-1, Relaxed),
                 tx.scrub_ns.swap(-1, Relaxed),
             ];
             Self { saved }
         }
         fn seek_to(&self) -> i64 {
-            plx_media::player::TX.seek_to_ns.load(std::sync::atomic::Ordering::Relaxed)
+            plx_play_feed::shared::FEED_TX.seek_to_ns.load(std::sync::atomic::Ordering::Relaxed)
         }
     }
     impl Drop for SeekGlobals {
         fn drop(&mut self) {
             use std::sync::atomic::Ordering::Relaxed;
-            let (shared, tx) = (&plx_media::player::SHARED, &plx_media::player::TX);
-            shared.playpos_ns.store(self.saved[0], Relaxed);
-            shared.duration_ns.store(self.saved[1], Relaxed);
-            shared.seek_display_ns.store(self.saved[2], Relaxed);
-            tx.seek_to_ns.store(self.saved[3], Relaxed);
-            tx.scrub_ns.store(self.saved[4], Relaxed);
+            let (shared, feed, tx) = (&plx_play_feed::shared::FEED_SHARED, &plx_play_feed::shared::FEED_TX, &plx_media::player::TX);
+            shared.seek_display_ns.store(self.saved[0], Relaxed);
+            feed.seek_to_ns.store(self.saved[1], Relaxed);
+            tx.scrub_ns.store(self.saved[2], Relaxed);
         }
     }
 
@@ -4812,21 +5131,180 @@ mod lifecycle_regression_tests {
         );
     }
 
-    /// **Previous and Next are not interchangeable in the performer.** With the playhead past the
-    /// restart threshold, Previous restarts the item (`queue_transport::step(Previous)` seeks to 0);
-    /// Next, with no queue behind it, asks for no seek at all. A swap of the two steps fails both ways.
+    /// **Previous and Next are queue steps and never seeks.** With the playhead well into the item
+    /// (it used to be past Previous's five-second restart threshold, where `queue_transport::step`
+    /// seeked to 0 and rewrote the episode's resume point), neither step, with no queue behind or
+    /// after the item, asks for a seek: an item with no neighbour has nothing to step to.
     #[test]
-    fn previous_steps_the_queue_back_and_next_steps_it_forward() {
+    fn previous_and_next_with_no_neighbour_seek_nowhere() {
         use plx_appkit::player_hud::command::HudCommand;
         let _serial = plx_base::testlock::serial();
         let mut app = app();
-        let globals = SeekGlobals::set(40_000_000_000, 100_000_000_000);
+        let globals = SeekGlobals::set(&mut app, 40_000_000_000, 100_000_000_000);
         super::super::bridge::nav_push(&mut app.pages, AppArg::Player);
         frame(&mut app, 16);
         perform_on_a_mounted_player(&mut app, HudCommand::Next, 100);
         assert_eq!(globals.seek_to(), -1, "Next, with nothing queued after it, seeks nowhere");
         perform_on_a_mounted_player(&mut app, HudCommand::Previous, 200);
-        assert_eq!(globals.seek_to(), 0, "Previous past the threshold restarts the item");
+        assert_eq!(globals.seek_to(), -1, "Previous, with nothing queued before it, seeks nowhere: it is not a restart");
+    }
+
+    /// **A section no control opens is reached through More, and focus ends on a drawn control.** The package places
+    /// no Chapters or Info opener (the reference with its two discs taken out), under both section policies. More
+    /// lists the Chapters row; OK on it closes More, the performer opens the strip, and the engine holds the strip's
+    /// first card, not the gear More was opened from. BACK then closes the section, and with no opener disc to hand focus
+    /// back to it lands on the scrub bar, which the package draws and the compact state focuses (the page's own rule: the
+    /// opener, else the latest section, else the scrubber).
+    #[test]
+    fn a_section_no_control_opens_is_reached_through_more_and_back_leaves_focus_on_a_drawn_control() {
+        use plx_appkit::more_menu::{Action, MoreRow};
+        use plx_appkit::player_hud::command::{HudCommand, MorePage, Section};
+        use plx_appkit::player_hud::geometry::{GROUP_SCRUB, GROUP_STRIP};
+        use plx_appkit::player_hud::ELEM_SCRUB;
+        use plx_machine::machine::{Delivery, Fx, InputOwner, MachineId, Tick};
+        use plx_ui::form::FormId;
+        use plx_ui::screen::ScreenEvent;
+        let _serial = plx_base::testlock::serial();
+        let chapter = |index: i64| plx_data::metadata::Chapter { index, start_ms: index * 60_000, title: format!("Chapter {index}"), thumb: String::new() };
+        for policy in ["modal", "inline"] {
+            let mut app = self::app();
+            app.bridge.seed_player_compiled(plx_appkit::player_hud::loaded::reference_without_openers_for_test(policy));
+            assert!(app.bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::InstallPlaying(Some(plx_data::metadata::PlayingItem {
+                sid: plx_plex::plex::ServerId::from_raw(0),
+                rk: "rk".into(),
+                duration_ms: None,
+                show_rk: String::new(),
+                kind: String::new(),
+                audio: Vec::new(),
+                subs: Vec::new(),
+                video_fps: 0.0,
+                width: 0,
+                height: 0,
+                bitrate: 0,
+                dovi: Default::default(),
+                markers: Vec::new(),
+                chapters: (1..=2).map(chapter).collect(),
+                hdr: false,
+            }))));
+            super::super::bridge::nav_push(&mut app.pages, AppArg::Player);
+            frame(&mut app, 16);
+            // the loop pushes the frame's model into the page; the test pushes the one fact the rows read
+            super::super::bridge::player_mut(&mut app.pages).expect("mounted").model.chapters = true;
+            let page_entry = app.pages.nav.top_page().expect("the player page").id;
+            let held = |app: &App| app.pages.input.engine.current(InputOwner::Entry(page_entry)).map(|k| k.elem);
+
+            super::playback::perform_hud_command(
+                HudCommand::OpenMore(MorePage::Root),
+                &mut app.player,
+                &mut app.adapters.player,
+                &mut app.repause_at,
+                100,
+                &mut app.refresh_hubs,
+                &mut app.pages,
+                &mut app.bridge,
+            );
+            for later in [116, 132, 148, 164] {
+                frame(&mut app, later);
+            }
+            let row = MoreRow::Act(Action::Hud(HudCommand::ToggleSection(Section::Chapters)));
+            let InputOwner::Entry(more) = app.pages.nav.input_owner().expect("More owns input") else { panic!("an entry") };
+            let instance = app.pages.nav.entry(more).and_then(|e| e.inst.as_ref()).map(|i| i.id).expect("More's instance");
+            let to = MachineId::Instance(instance);
+            app.pages.emit(to, Fx::Deliver(to, Delivery::Screen(ScreenEvent::Activate(row.key().0))));
+            frame(&mut app, 200);
+            let reqs = app.bridge.take_player_reqs();
+            player_requests(
+                &mut app.player,
+                &mut app.adapters.player,
+                &mut app.repause_at,
+                reqs,
+                216,
+                &mut app.refresh_hubs,
+                &mut app.pages,
+                &mut app.bridge,
+                &mut app.ok_armed,
+                &mut app.input.press,
+            );
+            for later in [232, 248, 264, 280, 296, 312, 328, 344] {
+                frame(&mut app, later);
+            }
+            assert_eq!(super::super::bridge::player_overlay_kind(&app.pages), None, "{policy}: More is gone");
+            let sections = |app: &App| super::super::bridge::player(&app.pages).expect("mounted").hud.sections.iter().collect::<Vec<_>>();
+            assert_eq!(sections(&app), vec![Section::Chapters], "{policy}: the section opened");
+            assert_eq!(
+                held(&app),
+                Some(plx_appkit::player_hud::ELEM_CHAPTER_BASE),
+                "{policy}: the engine holds the strip's first card, not the gear More was opened from"
+            );
+            assert_eq!(super::super::bridge::player(&app.pages).expect("mounted").hud.nav.focus, GROUP_STRIP, "{policy}");
+
+            // BACK closes the section; there is no opener disc to give focus back to
+            let key = |edge_down: bool, at: u32| {
+                let tick = Tick { ms: at, dt_us: 16_000 };
+                if edge_down { plx_ui::fixture::key(plx_machine::machine::Key::Back, tick) } else { plx_ui::fixture::key_up(plx_machine::machine::Key::Back, tick) }
+            };
+            super::super::bridge::frame(&mut app.pages, &mut app.bridge, Tick { ms: 400, dt_us: 16_000 }, vec![key(true, 400)]);
+            frame(&mut app, 416);
+            super::super::bridge::frame(&mut app.pages, &mut app.bridge, Tick { ms: 512, dt_us: 16_000 }, vec![key(false, 512)]);
+            for later in [528, 560, 600, 700, 800] {
+                frame(&mut app, later);
+            }
+            assert_eq!(sections(&app), Vec::<Section>::new(), "{policy}: BACK closed it");
+            assert_eq!(held(&app), Some(ELEM_SCRUB), "{policy}: focus is on the scrub bar, which the package draws");
+            assert_eq!(super::super::bridge::player(&app.pages).expect("mounted").hud.nav.focus, GROUP_SCRUB, "{policy}");
+        }
+    }
+
+    /// **A folded Go to Show/Movie row performs `go_to_detail`**: the performer leaves playback for the page of the
+    /// playing item's `detail_rk` (the Info card's own destination), landing the Detail page on top and taking the
+    /// player down. The row's own gate (no row without a ratingKey) is `folded_tests::the_reference_folds_the_two_info_actions`.
+    #[test]
+    fn go_to_detail_leaves_playback_for_the_playing_items_page() {
+        use plx_appkit::player_hud::command::HudCommand;
+        use plx_screens::registry::ContentArg;
+        let _serial = plx_base::testlock::serial();
+        let mut app = self::app();
+        super::super::bridge::nav_push(&mut app.pages, AppArg::Player);
+        frame(&mut app, 16);
+        assert!(app.bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::SetNowPlaying(Some(plx_data::metadata::NowPlaying {
+            is_episode: false,
+            is_real_episode: false,
+            is_movie: false,
+            title: String::new(),
+            ep_title: String::new(),
+            season: 0,
+            index: 0,
+            summary: String::new(),
+            year: 0,
+            dur_ms: 0,
+            rating: String::new(),
+            thumb: String::new(),
+            detail_rk: "777".into(),
+        }))));
+        assert!(super::super::bridge::player(&app.pages).is_some(), "the player is up before the command");
+        perform_on_a_mounted_player(&mut app, HudCommand::GoToDetail, 100);
+        for later in [116, 132, 148, 164, 180, 196, 212] {
+            frame(&mut app, later);
+        }
+        let top = app.pages.nav.top_page().expect("a page is on top");
+        assert!(matches!(&top.arg, AppArg::Content(ContentArg::Detail { rk, .. }) if rk == "777"), "the item's own page is on top");
+        assert!(super::super::bridge::player(&app.pages).is_none(), "and the player is gone");
+    }
+
+    /// **A folded From Beginning row performs the Info card's own action**: the performer seeks to 0, wherever the
+    /// playhead is, and keeps the transport up. (The reference folds this command and `go_to_detail`.)
+    #[test]
+    fn from_beginning_seeks_to_the_start() {
+        use plx_appkit::player_hud::command::HudCommand;
+        let _serial = plx_base::testlock::serial();
+        let mut app = self::app();
+        let globals = SeekGlobals::set(&mut app, 40_000_000_000, 100_000_000_000);
+        super::super::bridge::nav_push(&mut app.pages, AppArg::Player);
+        frame(&mut app, 16);
+        perform_on_a_mounted_player(&mut app, HudCommand::FromBeginning, 100);
+        assert_eq!(globals.seek_to(), 0, "the item starts over");
+        let player = super::super::bridge::player(&app.pages).expect("mounted");
+        assert!(player.hud.until >= 100 + HUD_LINGER_MS, "and the transport stays up");
     }
 
     /// **`toggle_play` in the performer is the keys' own function**: a pending scrub target is taken
@@ -4836,7 +5314,7 @@ mod lifecycle_regression_tests {
         use plx_appkit::player_hud::command::HudCommand;
         let _serial = plx_base::testlock::serial();
         let mut app = app();
-        let globals = SeekGlobals::set(40_000_000_000, 100_000_000_000);
+        let globals = SeekGlobals::set(&mut app, 40_000_000_000, 100_000_000_000);
         super::super::bridge::nav_push(&mut app.pages, AppArg::Player);
         frame(&mut app, 16);
         super::super::bridge::player_mut(&mut app.pages).expect("mounted").scrub.ns = 60_000_000_000;
@@ -4854,7 +5332,7 @@ mod lifecycle_regression_tests {
         use std::num::NonZeroI32;
         let _serial = plx_base::testlock::serial();
         let mut app = app();
-        let globals = SeekGlobals::set(40_000_000_000, 100_000_000_000);
+        let globals = SeekGlobals::set(&mut app, 40_000_000_000, 100_000_000_000);
         super::super::bridge::nav_push(&mut app.pages, AppArg::Player);
         frame(&mut app, 16);
         let seek = HudCommand::Seek(SeekBy::Secs(NonZeroI32::new(10).unwrap()));
@@ -4867,20 +5345,19 @@ mod lifecycle_regression_tests {
         assert_eq!(globals.seek_to(), 60_000_000_000, "the second press accumulates");
     }
 
-    /// **Section commands toggle**: `toggle_section` opens its panel and dismisses it when the same
-    /// panel is already up, the way the Info card's own tab does.
+    /// **Section commands toggle**: `toggle_section` opens the section on the player PAGE (its own state,
+    /// `hud.sections`) and a second one closes it. Nothing reaches the overlay stack for it: no panel is pushed.
     #[test]
-    fn toggle_section_opens_its_panel_and_a_second_press_closes_it() {
+    fn toggle_section_opens_the_page_section_and_a_second_press_closes_it() {
         use plx_appkit::player_hud::command::{HudCommand, Section};
-        use plx_screens::player::overlay::OverlayKind;
         let _serial = plx_base::testlock::serial();
         let mut app = app();
         super::super::bridge::nav_push(&mut app.pages, AppArg::Player);
         frame(&mut app, 16);
         let mut now = 100;
-        for want in [Some(OverlayKind::Chapters), None] {
+        for want in [true, false] {
             super::playback::perform_hud_command(
-                HudCommand::ToggleSection(Section::Chapters),
+                HudCommand::ToggleSection(Section::Info),
                 &mut app.player,
                 &mut app.adapters.player,
                 &mut app.repause_at,
@@ -4893,9 +5370,113 @@ mod lifecycle_regression_tests {
                 now += 16;
                 frame(&mut app, now);
             }
-            assert_eq!(super::super::bridge::player_overlay_kind(&app.pages), want);
+            let open = super::super::bridge::player(&app.pages).is_some_and(|p| p.hud.sections.contains(Section::Info));
+            assert_eq!(open, want, "Info {}", if want { "opens" } else { "closes" });
+            assert_eq!(super::super::bridge::player_overlay_kind(&app.pages), None, "no overlay is pushed for a section");
             now += 100;
         }
+    }
+
+    /// **An app switch or a decoder park closes the open sections**, as it closed the Info card and the Chapters
+    /// strip when they were overlay panels (`close_player_overlays`): the viewer returns to the film, not to a page
+    /// whose first press the restore would spend.
+    #[test]
+    fn parking_playback_closes_the_open_sections() {
+        use plx_appkit::player_hud::command::{HudCommand, Section};
+        let _serial = plx_base::testlock::serial();
+        let mut app = app();
+        super::super::bridge::nav_push(&mut app.pages, AppArg::Player);
+        frame(&mut app, 16);
+        super::playback::perform_hud_command(
+            HudCommand::ToggleSection(Section::Info),
+            &mut app.player,
+            &mut app.adapters.player,
+            &mut app.repause_at,
+            100,
+            &mut app.refresh_hubs,
+            &mut app.pages,
+            &mut app.bridge,
+        );
+        let mut now = 100;
+        for _ in 0..24 {
+            now += 16;
+            frame(&mut app, now);
+        }
+        assert!(super::super::bridge::player(&app.pages).is_some_and(|p| p.hud.sections.contains(Section::Info)));
+        park_playback(&mut app);
+        for _ in 0..24 {
+            now += 16;
+            frame(&mut app, now);
+        }
+        assert!(
+            super::super::bridge::player(&app.pages).is_some_and(|p| !p.hud.sections.any()),
+            "the page is closed when the film is parked",
+        );
+    }
+
+    /// **WILL and DID park twice in one drain** (`0x103` and `0x104` both reach `park_playback`, and the first park
+    /// keeps the URL): the second must not undo the first. A close that queues one TOGGLE per open section reopens
+    /// the page when the two are applied at the same step.
+    #[test]
+    fn parking_twice_in_one_drain_leaves_the_sections_closed() {
+        use plx_appkit::player_hud::command::{HudCommand, Section};
+        let _serial = plx_base::testlock::serial();
+        let mut app = app();
+        super::super::bridge::nav_push(&mut app.pages, AppArg::Player);
+        frame(&mut app, 16);
+        super::playback::perform_hud_command(
+            HudCommand::ToggleSection(Section::Info),
+            &mut app.player,
+            &mut app.adapters.player,
+            &mut app.repause_at,
+            100,
+            &mut app.refresh_hubs,
+            &mut app.pages,
+            &mut app.bridge,
+        );
+        let mut now = 100;
+        for _ in 0..24 {
+            now += 16;
+            frame(&mut app, now);
+        }
+        assert!(super::super::bridge::player(&app.pages).is_some_and(|p| p.hud.sections.contains(Section::Info)));
+        park_playback(&mut app);
+        park_playback(&mut app);
+        for _ in 0..24 {
+            now += 16;
+            frame(&mut app, now);
+        }
+        assert!(
+            super::super::bridge::player(&app.pages).is_some_and(|p| !p.hud.sections.any()),
+            "two parks in one drain still leave the page closed",
+        );
+    }
+
+    /// Chapters opens only for an item that has chapters: with none playing, `toggle_section` is a no-op.
+    #[test]
+    fn toggle_section_chapters_does_nothing_for_an_item_without_chapters() {
+        use plx_appkit::player_hud::command::{HudCommand, Section};
+        let _serial = plx_base::testlock::serial();
+        let mut app = app();
+        super::super::bridge::nav_push(&mut app.pages, AppArg::Player);
+        frame(&mut app, 16);
+        super::playback::perform_hud_command(
+            HudCommand::ToggleSection(Section::Chapters),
+            &mut app.player,
+            &mut app.adapters.player,
+            &mut app.repause_at,
+            100,
+            &mut app.refresh_hubs,
+            &mut app.pages,
+            &mut app.bridge,
+        );
+        let mut now = 100;
+        for _ in 0..24 {
+            now += 16;
+            frame(&mut app, now);
+        }
+        assert!(super::super::bridge::player(&app.pages).is_some_and(|p| !p.hud.sections.any()));
+        assert_eq!(super::super::bridge::player_overlay_kind(&app.pages), None);
     }
 
     /// **The app ladder's player OK arm is unreachable.** A mounted player page owns the keys
@@ -4908,6 +5489,170 @@ mod lifecycle_regression_tests {
         super::super::bridge::nav_push(&mut app.pages, AppArg::Player);
         frame(&mut app, 16);
         assert!(super::super::bridge::owns_input(&app.pages), "the player page owns input");
+    }
+
+    fn back_pointer_test_app() -> (App, Frame) {
+        let mut app = app();
+        super::super::bridge::show_page(&mut app.pages, AppArg::Player);
+        frame(&mut app, 16);
+        clock::set_replay(100);
+        publish_product_frame(&mut app, true);
+        let mut fr = Frame::begin(&app.player.session, app.bridge.metadata_view());
+        fr.now = 100;
+        back_pointer_event(&mut app, &mut fr, SDL_MOUSEMOTION, 500);
+        dispatch_back_pointer_inputs(&mut app, &fr);
+        assert!(super::super::bridge::player(&app.pages).unwrap().hud.until > fr.now);
+        (app, fr)
+    }
+
+    fn back_pointer_event(app: &mut App, fr: &mut Frame, et: u32, x: i32) {
+        app.ev = [0; 128];
+        app.ev[20..24].copy_from_slice(&x.to_ne_bytes());
+        app.ev[24..28].copy_from_slice(&300i32.to_ne_bytes());
+        event(app, fr, et);
+    }
+
+    fn queue_back(app: &mut App, fr: &mut Frame) {
+        for pressed in [true, false] {
+            app.ev = encode_key(0, plx_ui::consts::WCODE_BACK, pressed);
+            event(app, fr, if pressed { SDL_KEYDOWN } else { SDL_KEYUP });
+        }
+    }
+
+    fn dispatch_back_pointer_inputs(app: &mut App, fr: &Frame) {
+        let tick = plx_machine::machine::Tick { ms: fr.now, dt_us: 16_000 };
+        super::super::bridge::frame(&mut app.pages, &mut app.bridge, tick, std::mem::take(&mut app.inputs));
+    }
+
+    #[test]
+    fn back_pointer_drift_in_the_same_sdl_batch_cannot_steal_the_exit() {
+        let _serial = plx_base::testlock::serial();
+        let (mut app, mut fr) = back_pointer_test_app();
+        queue_back(&mut app, &mut fr);
+        back_pointer_event(&mut app, &mut fr, SDL_MOUSEMOTION, 501);
+        app.ev = encode_key(0, WCODE_POINTER_HIDDEN, true);
+        event(&mut app, &mut fr, SDL_KEYDOWN);
+        queue_back(&mut app, &mut fr);
+
+        dispatch_back_pointer_inputs(&mut app, &fr);
+        assert!(!app.refresh_hubs);
+        content_requests(&mut app, &mut fr);
+        assert!(app.refresh_hubs, "the second Back exits even with drift in the same SDL batch");
+        assert!(!app.ptr.cur_hidden, "the exit supersedes the pending hide");
+    }
+
+    #[test]
+    fn back_pointer_exit_sees_the_dismissal_before_a_later_play_press() {
+        let _serial = plx_base::testlock::serial();
+        let (mut app, mut fr) = back_pointer_test_app();
+        queue_back(&mut app, &mut fr);
+        dispatch_back_pointer_inputs(&mut app, &fr);
+        content_requests(&mut app, &mut fr);
+        assert!(super::super::bridge::player(&app.pages).unwrap().hud.dismissed);
+
+        queue_back(&mut app, &mut fr);
+        app.ev = encode_key(0, plx_ui::consts::WCODE_PLAY, true);
+        event(&mut app, &mut fr, SDL_KEYDOWN);
+        dispatch_back_pointer_inputs(&mut app, &fr);
+        content_requests(&mut app, &mut fr);
+        assert!(app.refresh_hubs, "the later Play cannot un-dismiss the HUD before Back");
+    }
+
+    #[test]
+    fn back_pointer_exit_latch_is_spent_by_a_bound_press_in_the_same_batch() {
+        let _serial = plx_base::testlock::serial();
+        let (mut app, mut fr) = back_pointer_test_app();
+        plx_media::player::swap_state_for_test(&mut app.player.session, plx_media::player::PlaybackState::Buffering);
+        publish_product_frame(&mut app, true);
+        queue_back(&mut app, &mut fr);
+        app.ev = encode_key(b'1' as u32, 0, true);
+        event(&mut app, &mut fr, SDL_KEYDOWN);
+        queue_back(&mut app, &mut fr);
+
+        dispatch_back_pointer_inputs(&mut app, &fr);
+        content_requests(&mut app, &mut fr);
+        assert!(!app.refresh_hubs, "the intervening bound press disarms Back's exit");
+        assert!(super::super::bridge::player(&app.pages).unwrap().hud.exit_armed);
+    }
+
+    #[test]
+    fn back_pointer_drift_and_hidden_notification_keep_the_hud_down_until_four_pixels() {
+        let _serial = plx_base::testlock::serial();
+        let (mut app, mut fr) = back_pointer_test_app();
+        queue_back(&mut app, &mut fr);
+        dispatch_back_pointer_inputs(&mut app, &fr);
+        content_requests(&mut app, &mut fr);
+        assert!(app.ptr.cur_hidden);
+        assert!(app.ptr.click_is_ok(true, true), "a click while legacy transparency is installed is OK");
+        let focus = app.pages.focus();
+        for x in [502, 498, 502] {
+            app.ev = encode_key(0, WCODE_POINTER_HIDDEN, true);
+            event(&mut app, &mut fr, SDL_KEYDOWN);
+            back_pointer_event(&mut app, &mut fr, SDL_MOUSEMOTION, x);
+            dispatch_back_pointer_inputs(&mut app, &fr);
+            content_requests(&mut app, &mut fr);
+            assert!(super::super::bridge::player(&app.pages).unwrap().hud.dismissed);
+            assert!(app.ptr.cur_hidden);
+            assert_eq!(app.pages.focus(), focus);
+        }
+
+        back_pointer_event(&mut app, &mut fr, SDL_MOUSEMOTION, 504);
+        dispatch_back_pointer_inputs(&mut app, &fr);
+        content_requests(&mut app, &mut fr);
+        assert!(!super::super::bridge::player(&app.pages).unwrap().hud.dismissed);
+        assert!(!app.ptr.cur_hidden);
+        assert!(!app.ptr.click_is_ok(true, true));
+    }
+
+    #[test]
+    fn back_pointer_crossing_in_the_same_batch_cancels_the_hide() {
+        let _serial = plx_base::testlock::serial();
+        let (mut app, mut fr) = back_pointer_test_app();
+        queue_back(&mut app, &mut fr);
+        back_pointer_event(&mut app, &mut fr, SDL_MOUSEMOTION, 504);
+        dispatch_back_pointer_inputs(&mut app, &fr);
+        content_requests(&mut app, &mut fr);
+        assert!(!app.ptr.cur_hidden);
+        assert!(!super::super::bridge::player(&app.pages).unwrap().hud.dismissed);
+    }
+
+    #[test]
+    fn back_pointer_click_ignores_the_previous_frames_scrub_target() {
+        use plx_machine::machine::FocusKey;
+        use plx_screens::registry::PlayerReq;
+        use plx_ui::{screen::{Activate, Hover, Stop}, Rect};
+        let _serial = plx_base::testlock::serial();
+        let (mut app, mut fr) = back_pointer_test_app();
+        let key = FocusKey { elem: plx_appkit::player_hud::ELEM_SCRUB,
+            ..app.pages.focus().expect("the player has a scrub seat") };
+        app.pages.input.hit.fill(vec![Stop {
+            key, rect: Rect::FULL, rest_rect: Rect::FULL, clip: Rect::FULL,
+            hover: Hover::Ignore, activate: Activate::Direct,
+        }]);
+        app.pages.input.hit.swap();
+
+        queue_back(&mut app, &mut fr);
+        back_pointer_event(&mut app, &mut fr, SDL_MOUSEBUTTONDOWN, 500);
+        dispatch_back_pointer_inputs(&mut app, &fr);
+        assert!(app.bridge.take_player_reqs().contains(&PlayerReq::Transport(None)));
+        assert!(!super::super::bridge::player(&app.pages).unwrap().scrub.drag);
+    }
+
+    #[test]
+    fn back_pointer_cleanup_preserves_an_existing_hide() {
+        use plx_machine::machine::{InstanceId, MachineId};
+        use plx_screens::registry::BackCursorChange;
+        let target = (MachineId::Instance(InstanceId(1)), 7);
+        let replacement = (target.0, 8);
+        for already_hidden in [false, true] {
+            let mut ptr = Pointer::IDLE;
+            ptr.cur_hidden = already_hidden;
+            ptr.sync_back_cursor(Some(target), Some((target, BackCursorChange::Hide)));
+            assert!(ptr.cur_hidden && ptr.click_is_ok(true, true));
+            ptr.sync_back_cursor(Some(replacement), Some((target, BackCursorChange::Hide)));
+            assert_eq!(ptr.cur_hidden, already_hidden, "cleanup restores only Back's cursor");
+            assert!(!ptr.click_is_ok(true, true), "the previous playback cannot keep the hold");
+        }
     }
 
     #[test]
@@ -5040,6 +5785,9 @@ mod lifecycle_regression_tests {
         entered: mpsc::Receiver<()>,
         requests: Arc<Mutex<Vec<String>>>,
         stop: Arc<AtomicBool>,
+        /// The fixture's answer gate: while it is closed ([`Self::hold_answers`]) every request that
+        /// reaches the fixture waits, unanswered, until [`Self::answer_held`] opens it.
+        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
         worker: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -5077,6 +5825,21 @@ mod lifecycle_regression_tests {
         /// [`Self::serving`] with the server's answers chosen by `respond(request line)`. The first
         /// request still parks until [`Self::resolve`] releases it.
         fn serving_with(respond: impl Fn(&str) -> String + Send + 'static) -> Option<Rig> {
+            Self::serving_registered_as("lifecycle-fixture", respond)
+        }
+
+        /// [`Self::serving`] with the server registered by ADDRESS ONLY (`""` for its machine
+        /// identifier), the way a dev-token boot registers its primary
+        /// (`install_captured_registry` calls `register("", …)`): nothing has learned the id.
+        #[cfg(all(feature = "devtriggers", feature = "play-uri"))]
+        fn serving_by_address(successor: bool) -> Option<Rig> {
+            Self::serving_registered_as("",
+                move |request: &str| queue_body(request, successor).to_owned())
+        }
+
+        /// The fixture server, registered under `machine_id` (the registry's id for the client).
+        fn serving_registered_as(machine_id: &str, respond: impl Fn(&str) -> String + Send + 'static)
+            -> Option<Rig> {
             plx_plex::plex::reset_servers_for_test();
             plx_media::route::retire_pending_stops(); // the stop mailbox is process-global
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5088,6 +5851,8 @@ mod lifecycle_regression_tests {
             let log = requests.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let stopping = stop.clone();
+            let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let fixture_gate = gate.clone();
             let worker = match plx_base::task::spawn_small_keeping("lifecycle-fixture", move || {
                 let mut first = true;
                 while !stopping.load(Ordering::Acquire) {
@@ -5126,6 +5891,13 @@ mod lifecycle_regression_tests {
                         arrived.send(()).unwrap();
                         let _ = wait.recv_timeout(Duration::from_secs(5));
                     }
+                    {
+                        let (closed, opened) = &*fixture_gate;
+                        let mut held = closed.lock().unwrap();
+                        while *held && !stopping.load(Ordering::Acquire) {
+                            held = opened.wait_timeout(held, Duration::from_millis(50)).unwrap().0;
+                        }
+                    }
                     let body = respond(&request);
                     // a handler answers `!503` for a refusal: a 5xx with an empty body
                     let (status, body) = match body.as_str() {
@@ -5144,7 +5916,7 @@ mod lifecycle_regression_tests {
                 }
             };
             let sid = plx_plex::plex::register_for_test(
-                "lifecycle-fixture",
+                machine_id,
                 "127.0.0.1",
                 port as i32,
                 "synthetic",
@@ -5160,8 +5932,21 @@ mod lifecycle_regression_tests {
                 entered,
                 requests,
                 stop,
+                gate,
                 worker: Some(worker),
             })
+        }
+
+        /// Close the answer gate: every request the fixture receives from now on is logged and then
+        /// waits, unanswered, until [`Self::answer_held`]. The worker that sent it blocks on its reply,
+        /// so a resolve started after this cannot land inside the frame that started it.
+        fn hold_answers(&self) {
+            *self.gate.0.lock().unwrap() = true;
+        }
+
+        fn answer_held(&self) {
+            *self.gate.0.lock().unwrap() = false;
+            self.gate.1.notify_all();
         }
 
         fn request(&mut self) {
@@ -5177,8 +5962,16 @@ mod lifecycle_regression_tests {
                 "First",
                 "",
                 None,
+                "",
             ));
             self.entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+
+        /// The pipeline's decoder release as the app loop sees it: the Feed counts one, and the sample
+        /// the pump would take next is ingested now.
+        fn note_decoder_revoked(&mut self) {
+            plx_play_feed::shared::FEED_SHARED.raise_decoder_revoked();
+            plx_media::player::publish_feed_sample_for_test(&mut self.app.player.session, &mut self.app.adapters.player);
         }
 
         fn accept_start(&mut self) {
@@ -5224,16 +6017,17 @@ mod lifecycle_regression_tests {
         /// `accept_start` has mounted it), run out.
         fn expire_countdown_on_mounted_player(&mut self) -> Frame {
             let player = super::super::bridge::player_mut(&mut self.app.pages).unwrap();
-            player.up_next.tick(
-                plx_appkit::player_hud::ControlSlot::UpNext(plx_data::metadata::Marker {
+            let slot = plx_appkit::player_hud::ControlSlot::UpNext(plx_data::metadata::Marker {
                     kind: plx_data::metadata::MarkerKind::Credits,
                     start_ms: 0,
                     end_ms: 60_000,
                     final_seg: true,
-                }),
-                20,
-            );
+                });
+            player.up_next.tick(slot, 20);
             let mut fr = Frame::begin(&self.app.player.session, self.app.bridge.metadata_view());
+            // This rig tests foreground and stop ownership without a decoder/marker fetch.
+            // Inject the same resolved slot into the frame as into the countdown's Tick.
+            fr.ctrl = slot;
             fr.now = 20 + plx_appkit::up_next::COUNTDOWN_MS;
             assert!(player.up_next.expired(fr.now));
             fr
@@ -5242,6 +6036,7 @@ mod lifecycle_regression_tests {
 
     impl Drop for Rig {
         fn drop(&mut self) {
+            self.answer_held();
             let _ = self.release.send(());
             plx_media::route::cancel_play(&mut self.app.player.session);
             // `cancel_play` withdraws the landing but leaves the detached resolve worker running,
@@ -5271,11 +6066,13 @@ mod lifecycle_regression_tests {
             if let Some(h) = self.worker.take() {
                 plx_base::task::join("lifecycle-fixture", h);
             }
-            plx_media::player::SHARED.reset_session();
+            plx_play_feed::ff_test_support::reset_session_for_test(&mut plx_media::player::reset_common_for_test);
             plx_media::route::reset_player_control_for_test(&self.app.player.session);
             plx_plex::plex::reset_servers_for_test();
         }
     }
+
+    include!("run_uri_boot_tests.rs");
 
     // ---- track memory: what the viewer picked on one episode is what the next episode plays -----
 
@@ -5417,6 +6214,7 @@ mod lifecycle_regression_tests {
                 "Episode 1",
                 "",
                 None,
+                "",
             ));
             self.entered.recv_timeout(Duration::from_secs(3)).unwrap();
             self.resolve();
@@ -5432,7 +6230,8 @@ mod lifecycle_regression_tests {
             let plx_appkit::track_menu::TrackOk::Commit { commit, .. } = menu.commit_sub_track(index, meta) else {
                 panic!("the menu committed nothing for subtitle {id}");
             };
-            super::super::playback::commit_track(&mut self.app.player.session, commit);
+            super::super::playback::commit_track(&mut self.app.player.session,
+                &mut self.app.adapters.player, self.app.bridge.metadata_mut(), commit);
         }
 
         /// Pick the Subtitles tab's Forced only row through the track menu: focus it, OK, and perform
@@ -5444,7 +6243,8 @@ mod lifecycle_regression_tests {
             let plx_appkit::track_menu::TrackOk::Commit { commit, .. } = menu.on_ok(meta) else {
                 panic!("the menu committed nothing for Forced only");
             };
-            super::super::playback::commit_track(&mut self.app.player.session, commit);
+            super::super::playback::commit_track(&mut self.app.player.session,
+                &mut self.app.adapters.player, self.app.bridge.metadata_mut(), commit);
         }
 
         /// Pick the audio track `id` through the track menu: focus its row, OK.
@@ -5457,7 +6257,8 @@ mod lifecycle_regression_tests {
             let plx_appkit::track_menu::TrackOk::Commit { commit, .. } = menu.on_ok(meta) else {
                 panic!("the menu committed nothing for audio {id}");
             };
-            super::super::playback::commit_track(&mut self.app.player.session, commit);
+            super::super::playback::commit_track(&mut self.app.player.session,
+                &mut self.app.adapters.player, self.app.bridge.metadata_mut(), commit);
         }
 
         /// Advance to the queue's next episode the way the countdown does (the loop's
@@ -5568,12 +6369,14 @@ mod lifecycle_regression_tests {
         fr.dt = 0.016;
         let was_player = super::super::bridge::player(&app.pages).is_some();
         unsafe { playback_tick(app, &mut fr); }
+        super::publish_frame(&mut app.bridge, &app.player.session, was_player,
+            app.adapters.player.backend_viewer_paused());
         super::super::bridge::frame(&mut app.pages, &mut app.bridge,
             plx_machine::machine::Tick { ms: *t, dt_us: 16_000 }, std::mem::take(&mut app.inputs));
         if was_player && super::super::bridge::player(&app.pages).is_none() {
             restore_played_entry(app);
         }
-        content_requests(app, &fr);
+        content_requests(app, &mut fr);
         loop_requests(app);
         unsafe {
             update(app, &mut fr);
@@ -5946,10 +6749,12 @@ mod lifecycle_regression_tests {
         rig.accept_start();
         assert!(rig.app.adapters.player.is_live(), "fixture must create the actual Engine");
         // The measured decoder-release case: a paused video behind the screensaver.
-        set_paused(true);
+        assert!(plx_media::player::transport::set_transport_paused(
+            &mut rig.app.player.session, &mut rig.app.adapters.player, true,
+        ));
         let mut fr = Frame::begin(&rig.app.player.session, rig.app.bridge.metadata_view());
 
-        plx_media::player::note_decoder_revoked_for_test();
+        rig.note_decoder_revoked();
         unsafe { playback_tick(&mut rig.app, &mut fr); }
         assert!(!rig.app.adapters.player.is_live(), "the dead pipeline is dropped");
         assert!(rig.app.player.lifecycle.awaiting_load(), "…and the session parked for a restore");
@@ -5971,7 +6776,7 @@ mod lifecycle_regression_tests {
             rig.app.player.lifecycle.state()
         );
         assert!(
-            plx_media::player::seek_preroll_active(),
+            plx_media::player::seek_preroll_active(&rig.app.player.session),
             "…and rebuilds through the paused-seek preroll"
         );
         assert!(
@@ -5994,7 +6799,7 @@ mod lifecycle_regression_tests {
     /// woken by `press`. Returns the rig with the foreground Load the press claimed still pending,
     /// or `None` when the fixture worker could not be spawned. The guard is the FIRST field and the
     /// caller binds the tuple, so the rig drops first (its stop resets the transport), then the
-    /// guard puts the previous `TX.paused` back.
+    /// guard puts the previous `FEED_TX.paused` back.
     fn wake_a_decoder_park(paused: bool, press: WakeWith) -> Option<(TransportPaused, Rig, Frame)> {
         let guard = TransportPaused::keep();
         let mut rig = Rig::new()?;
@@ -6002,10 +6807,12 @@ mod lifecycle_regression_tests {
         rig.resolve();
         rig.accept_start();
         assert!(rig.app.adapters.player.is_live(), "fixture must create the actual Engine");
-        set_paused(paused);
+        assert!(plx_media::player::transport::set_transport_paused(
+            &mut rig.app.player.session, &mut rig.app.adapters.player, paused,
+        ));
         let mut fr = Frame::begin(&rig.app.player.session, rig.app.bridge.metadata_view());
 
-        plx_media::player::note_decoder_revoked_for_test();
+        rig.note_decoder_revoked();
         unsafe { playback_tick(&mut rig.app, &mut fr); }
         assert!(rig.app.player.lifecycle.awaiting_load(), "{press:?}: the session parked");
 
@@ -6034,7 +6841,11 @@ mod lifecycle_regression_tests {
                 event(&mut rig.app, &mut fr, SDL_MOUSEBUTTONDOWN);
             }
         }
-        assert!(!rig.app.player.lifecycle.awaiting_load(), "{press:?}: the press claimed the restore");
+        assert!(!rig.app.player.lifecycle.awaiting_load(),
+            "{press:?}: the press claimed the restore; state={:?}, release_busy={}, queued={}, backend={:?}, offer={:?}",
+            rig.app.player.lifecycle.state(), rig.app.adapters.player.release_busy(),
+            rig.app.adapters.player.watching_queued_start(),
+            rig.app.adapters.player.backend_snapshot(), rig.app.player.session.backend_offer());
         assert!(rig.app.inputs.is_empty(), "{press:?}: …and was spent on it, not handed to the page");
         Some((guard, rig, fr))
     }
@@ -6062,7 +6873,7 @@ mod lifecycle_regression_tests {
     /// (`PlayerScreen`'s click on no control), which on a paused picture means play. Each claims
     /// the restore with `ForegroundInput::PlayKey`: the exact saved offset, the clock Playing.
     ///
-    /// The Load must also START unpaused. The park keeps `TX.paused` (a reload reset), and the
+    /// The Load must also START unpaused. The park keeps `FEED_TX.paused` (a reload reset), and the
     /// Load arms its initial clock hold from it: under the stale pause the hold was the
     /// viewer's, which fenced the Load's first Play behind a prime and left the actual Play to a
     /// later `PlayClock`. `clock_user_held_for_test` is that fence.
@@ -6089,20 +6900,20 @@ mod lifecycle_regression_tests {
                 "{press:?} must restore the paused snapshot Playing, got {:?}",
                 rig.app.player.lifecycle.state()
             );
-            assert!(!paused(), "{press:?}: the viewer's resume is published before the Load");
+            assert!(!paused(&rig.app.player.session), "{press:?}: the viewer's resume is published before the Load");
             assert!(
-                !plx_media::player::clock_user_held_for_test(),
+                !plx_play_feed::shared::FEED_SHARED.clock_user_held_for_test(),
                 "{press:?}: the Load's first Play must not be fenced behind the viewer's pause"
             );
             assert!(
-                !plx_media::player::seek_preroll_active(),
+                !plx_media::player::seek_preroll_active(&rig.app.player.session),
                 "{press:?}: a Playing restore must not open the paused-seek preroll"
             );
 
             land_the_wake_load(&mut rig, &mut fr);
             assert_eq!(rig.app.player.lifecycle.state(), ForegroundState::Idle, "{press:?}");
-            assert!(!paused(), "{press:?}: the started restore plays");
-            assert!(!plx_media::player::seek_preroll_active(), "{press:?}: and shows no preroll");
+            assert!(!paused(&rig.app.player.session), "{press:?}: the started restore plays");
+            assert!(!plx_media::player::seek_preroll_active(&rig.app.player.session), "{press:?}: and shows no preroll");
             assert!(
                 !claim_press_after_decoder_release(&mut rig.app, WakePress::Wake),
                 "{press:?}: the next press is ordinary"
@@ -6134,8 +6945,8 @@ mod lifecycle_regression_tests {
             "OK keeps the saved pause, got {:?}",
             rig.app.player.lifecycle.state()
         );
-        assert!(paused(), "the viewer's pause stands");
-        assert!(plx_media::player::seek_preroll_active(), "…and the resume frame shows through the preroll");
+        assert!(viewer_paused_for(&rig.app.player.session, &rig.app.adapters.player), "the viewer's pause stands");
+        assert!(plx_media::player::seek_preroll_active(&rig.app.player.session), "…and the resume frame shows through the preroll");
     }
 
     /// **A toggle that wakes a PLAYING decoder-release park is spent as a wake.** PLAYPAUSE (or
@@ -6164,7 +6975,7 @@ mod lifecycle_regression_tests {
             );
             land_the_wake_load(&mut rig, &mut fr);
             assert_eq!(rig.app.player.lifecycle.state(), ForegroundState::Idle, "{press:?}");
-            assert!(!paused(), "{press:?}: the restore plays");
+            assert!(!paused(&rig.app.player.session), "{press:?}: the restore plays");
         }
     }
 
@@ -6191,8 +7002,8 @@ mod lifecycle_regression_tests {
             "a click on a control keeps the saved pause, got {:?}",
             rig.app.player.lifecycle.state()
         );
-        assert!(paused(), "the viewer's pause stands");
-        assert!(plx_media::player::seek_preroll_active(), "…and the resume frame shows through the preroll");
+        assert!(viewer_paused_for(&rig.app.player.session, &rig.app.adapters.player), "the viewer's pause stands");
+        assert!(plx_media::player::seek_preroll_active(&rig.app.player.session), "…and the resume frame shows through the preroll");
         assert!(!rig.app.ptr.ok_from_click, "the click was not re-sent as OK, so this is the wake path");
     }
 
@@ -6226,7 +7037,8 @@ mod lifecycle_regression_tests {
             unreachable!("RefusedLoad starts no rollback")
         }
 
-        fn before_load(&mut self, _resume_ns: i64, _clock: ForegroundClock) {}
+        fn before_load(&mut self, _ps: &mut plx_media::route::PlaybackSession,
+            _resume_ns: i64, _clock: ForegroundClock) {}
 
         fn start_load(
             &mut self,
@@ -6248,7 +7060,7 @@ mod lifecycle_regression_tests {
         ) {
         }
 
-        fn play_clock(&mut self) -> bool {
+        fn play_clock(&mut self, _ps: &mut plx_media::route::PlaybackSession) -> bool {
             unreachable!("RefusedLoad starts no clock")
         }
     }
@@ -6257,7 +7069,7 @@ mod lifecycle_regression_tests {
     /// commits the resume so a Load that BUILDS the Engine does not arm its clock hold under the
     /// stale pause. `start_load` over an Engine the pump already launched (a replacement after a
     /// refused restore) builds nothing: the Engine keeps the viewer's pause and `PlayClock` has to
-    /// resume it for real, which it only does while `TX.paused` still reads Paused.
+    /// resume it for real, which it only does while `FEED_TX.paused` still reads Paused.
     #[test]
     fn a_playing_load_over_a_live_engine_does_not_publish_the_viewers_resume() {
         let _serial = plx_base::testlock::serial();
@@ -6276,10 +7088,11 @@ mod lifecycle_regression_tests {
         // The viewer pauses the live Engine through the real transport, so it owns a user hold
         // that only a real resume releases.
         assert!(
-            plx_media::player::transport::set_transport_paused(&mut rig.app.adapters.player, true),
+            plx_media::player::transport::set_transport_paused(&mut rig.app.player.session,
+                &mut rig.app.adapters.player, true),
             "the fixture's pause is accepted"
         );
-        assert!(paused(), "the Engine is under the viewer's pause");
+        assert!(viewer_paused_for(&rig.app.player.session, &rig.app.adapters.player), "the common owner holds the viewer's pause goal");
         // Prepared after a refused foreground Load, with the pump's replacement Engine live. (The
         // `PlayClock` that follows a CurrentAttempt landing is not driven here: the host rig arms
         // the Engine's initial hold from the pause at its START, so a pause pressed afterwards
@@ -6313,12 +7126,12 @@ mod lifecycle_regression_tests {
             },
         );
         assert!(
-            paused(),
+            viewer_paused_for(&rig.app.player.session, &rig.app.adapters.player),
             "a Load that builds no Engine must not publish the viewer's resume over the live Engine's pause"
         );
     }
 
-    /// **The transport guard restores AFTER the rig stops.** The rig's stop resets `TX.paused`,
+    /// **The transport guard restores AFTER the rig stops.** The rig's stop resets `FEED_TX.paused`,
     /// so a guard that drops first has its restore overwritten.
     #[test]
     fn the_transport_guard_restores_after_the_rig_stops() {
@@ -6336,7 +7149,7 @@ mod lifecycle_regression_tests {
                 return;
             };
         }
-        assert!(paused(), "the guard's restore must outlive the rig's reset");
+        assert!(feed_paused(), "the guard's restore must outlive the rig's reset");
     }
 
     /// **A surface open over the parked player gets its own press, not the restore.**
@@ -6360,7 +7173,7 @@ mod lifecycle_regression_tests {
         frame(&mut rig.app, 0); // settle the pending Player page mount before opening a surface
         let mut fr = Frame::begin(&rig.app.player.session, rig.app.bridge.metadata_view());
 
-        plx_media::player::note_decoder_revoked_for_test();
+        rig.note_decoder_revoked();
         unsafe { playback_tick(&mut rig.app, &mut fr); }
         assert!(rig.app.player.lifecycle.awaiting_load(), "the session is parked for a restore");
 
@@ -6442,6 +7255,106 @@ mod lifecycle_regression_tests {
         assert!(plx_media::route::up_next(&rig.app.player.session).is_none());
     }
 
+    #[test]
+    fn auto_advance_describes_the_successor_on_the_playback_server() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::serving_with(|request| {
+            if request.starts_with("GET /library/metadata/2?") {
+                // The fixture hosts two PMS identities, distinguished by their test tokens.
+                if request.contains("X-Plex-Token=browsed-server") {
+                    return r#"{"MediaContainer":{"size":1,"Metadata":[
+                        {"ratingKey":"2","type":"episode","title":"Unrelated",
+                         "grandparentTitle":"Local Show","parentIndex":1,"index":3}]}}"#.into();
+                }
+                return r#"{"MediaContainer":{"size":1,"Metadata":[
+                    {"ratingKey":"2","type":"episode","title":"Next",
+                     "grandparentTitle":"Remote Show","parentIndex":2,"index":20}]}}"#.into();
+            }
+            queue_body(request, true).to_owned()
+        }) else {
+            eprintln!("SKIPPED auto_advance_describes_the_successor_on_the_playback_server: fixture worker thread could not be spawned");
+            return;
+        };
+        let port = plx_plex::plex::client_for(rig.sid).unwrap().port();
+        let browsed = plx_plex::plex::register_for_test(
+            "browsed-server", "127.0.0.1", port, "browsed-server", "lifecycle-fixture",
+        );
+        assert_ne!(rig.sid, browsed);
+        assert!(plx_plex::plex::set_current(browsed));
+
+        let mut fr = rig.due_up_next();
+        unsafe { playback_tick(&mut rig.app, &mut fr) };
+        poll_until("the successor's playback plan must land", || {
+            plx_media::route::pump_play(&mut rig.app.player.session, rig.app.bridge.metadata_mut())
+                .is_some()
+        });
+        assert_eq!(plx_media::route::cur_rk(&rig.app.player.session), "2");
+        assert_eq!(plx_media::route::cur_sid(&rig.app.player.session), rig.sid);
+
+        let bridge = &mut rig.app.bridge;
+        assert_eq!(bridge.run_held_store_jobs_of_for_test(plx_data::stores::StoreId::Metadata), 1);
+        assert!(bridge.metadata_pump_detail());
+
+        let meta = bridge.metadata_view();
+        let playing = meta.now_playing().expect("the overlay must describe the successor");
+        assert_eq!(
+            (playing.title.as_str(), playing.ep_title.as_str(), playing.season, playing.index),
+            ("Remote Show", "Next", 2, 20),
+        );
+        assert_eq!(meta.current().unwrap().sid, rig.sid);
+    }
+
+    #[test]
+    fn server_stop_blocks_an_up_next_action_sampled_before_the_reply() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::serving_with(|request| {
+            if request.contains("/:/timeline?") && request.contains("state=playing") {
+                return r#"{"MediaContainer":{"terminationCode":2006,"terminationText":"stopped by the admin"}}"#.into();
+            }
+            queue_body(request, true).to_owned()
+        }) else {
+            eprintln!("SKIPPED server stop: lifecycle fixture worker could not be spawned");
+            return;
+        };
+        let mut fr = rig.due_up_next();
+        let transaction = plx_media::route::begin_route_start().unwrap();
+        assert!(plx_media::route::prepare_route_start(transaction));
+        let attempt = plx_media::route::claim_route_start_attempt(transaction).unwrap();
+        assert!(plx_media::route::settle_route_start(
+            &mut rig.app.player.session, attempt, plx_media::route::RouteStartResult::Started,
+        ));
+        let lease = plx_media::route::begin_timeline_reporting(&rig.app.player.session).unwrap();
+        assert!(!plx_media::route::report_timeline(&lease, plx_plex::plex::TimelineState::Playing, 12_000, 60_000));
+        assert!(plx_media::player::server_stop_applies(&rig.app.player.session));
+
+        unsafe { playback_tick(&mut rig.app, &mut fr); }
+
+        assert!(!plx_media::route::play_pending());
+        assert!(!rig.app.player.session.finished);
+        assert_eq!(plx_media::player::error_now(&rig.app.player.session).kind, plx_media::player::FailureKind::ServerStopped);
+        assert_eq!(plx_media::route::up_next(&rig.app.player.session).unwrap().rk, "2");
+    }
+
+    #[test]
+    fn an_expired_up_next_does_not_preempt_current_automatic_credits() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!("SKIPPED automatic credits precedence: lifecycle fixture worker could not be spawned");
+            return;
+        };
+        let mut fr = rig.due_up_next();
+        let marker = fr.ctrl.marker().expect("the injected Up Next segment");
+        let mut prompt = plx_appkit::skip_pill::prompt_for(marker);
+        prompt.automatic = true;
+        for slot in [plx_appkit::player_hud::ControlSlot::Skip(prompt),
+            plx_appkit::player_hud::ControlSlot::AutomaticUpNext(marker)] {
+            fr.ctrl = slot;
+            unsafe { playback_tick(&mut rig.app, &mut fr); }
+            assert!(!plx_media::route::play_pending(), "Automatic credits need their own presented countdown");
+            assert_eq!(plx_media::route::cur_rk(&rig.app.player.session), "1");
+        }
+    }
+
     /// The first half of every foreground restore below: playback, an OS background and a DID
     /// foreground whose Load is launched and tracked (`LoadPending`) with its Engine standing.
     /// Returns the frame the rest of the test keeps driving and the exact Load attempt.
@@ -6460,8 +7373,7 @@ mod lifecycle_regression_tests {
         // DID-foreground seams directly after granting the same WindowActivity permission.
         rig.app.window_activity.event(0x106);
         super::super::bridge::foreground(&mut rig.app.pages);
-        assert_eq!(
-            drive_foreground(
+        let activation = drive_foreground(
                 &mut rig.app.player.lifecycle,
                 &mut rig.app.player.session,
                 ForegroundInput::DidForeground,
@@ -6469,9 +7381,12 @@ mod lifecycle_regression_tests {
                     pa: &mut rig.app.adapters.player,
                     repause_at: &mut rig.app.repause_at,
                 },
-            ),
-            ForegroundActivation::Launched
-        );
+            );
+        assert_eq!(activation, ForegroundActivation::Launched,
+            "state={:?}, release_busy={}, queued={}, backend={:?}, offer={:?}",
+            rig.app.player.lifecycle.state(), rig.app.adapters.player.release_busy(),
+            rig.app.adapters.player.watching_queued_start(),
+            rig.app.adapters.player.backend_snapshot(), rig.app.player.session.backend_offer());
         let attempt = rig
             .app
             .player
@@ -6523,7 +7438,7 @@ mod lifecycle_regression_tests {
     /// **Resume-Load ownership, case 1 of 2 (main 0c9eec250, the S1 lane's step 0): an ASYNCHRONOUS
     /// pre-picture refusal of a foreground-resume Load is the PUMP's.** The Load call returned
     /// `Started` (the foreground machine read that through `route_start_status` and let go: `Idle`),
-    /// and `type=18` arrived afterwards. `SHARED.load_failed` does not say whose Load it was, so the
+    /// and `type=18` arrived afterwards. `FEED_SHARED.load_failed` does not say whose Load it was, so the
     /// pump reads it on the live Engine and runs the failed-open ladder. This is the split
     /// `OpenRecovery` keeps: it owns a refusal the pump observes after a Load call returned.
     ///
@@ -6549,7 +7464,7 @@ mod lifecycle_regression_tests {
             plx_media::route::RouteStartResult::Started,
         ));
         // `type=18` after the Load call returned, before any picture.
-        plx_media::player::SHARED.load_failed.store(true, std::sync::atomic::Ordering::Release);
+        plx_play_feed::shared::FEED_SHARED.load_failed.store(true, std::sync::atomic::Ordering::Release);
 
         let (state_after_pump, life_after_pump) = pump_then_poll(&mut rig, 48);
         assert_eq!(
@@ -6619,7 +7534,7 @@ mod lifecycle_regression_tests {
             attempt,
             plx_media::route::RouteStartResult::StartFailed,
         ));
-        plx_media::player::SHARED.load_failed.store(true, std::sync::atomic::Ordering::Release);
+        plx_play_feed::shared::FEED_SHARED.load_failed.store(true, std::sync::atomic::Ordering::Release);
 
         let (state_after_pump, life_after_pump) = pump_then_poll(&mut rig, 48);
         assert_ne!(
@@ -6639,6 +7554,38 @@ mod lifecycle_regression_tests {
             plx_media::player::PlaybackState::Error,
             "…and nothing raised the read-out after it either"
         );
+    }
+
+    /// **A claim hold's pause is the native pause an engineless foreground-resume Load must clear.**
+    /// `before_load` (Playing) reads the transport's own pause (`transport::paused`), the one the new
+    /// Load arms its clock hold from, so a pause the claim hold loaned still counts: with the viewer's
+    /// view of it (`viewer_paused_for`, which excludes the hold's loan) the Load would arm its
+    /// hold from a stale pause and start under it, owing a late `PlayClock` the whole Play.
+    #[test]
+    fn before_load_clears_a_pause_the_claim_hold_owns_when_no_engine_is_live() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else {
+            eprintln!(
+                "SKIPPED before_load_clears_a_pause_the_claim_hold_owns_when_no_engine_is_live: \
+                 lifecycle fixture worker thread could not be spawned"
+            );
+            return;
+        };
+        let _ = refuse_restore(&mut rig);
+        let (ps, pa) = (&mut rig.app.player.session, &mut rig.app.adapters.player);
+        assert!(!pa.is_live(), "the premise: a Prepared restore with no Engine");
+        plx_media::player::commit_paused(ps, pa, true);
+        plx_media::player::claim_hold::hold_for_test(7, true);
+        plx_media::route::force_applying_for_test(7);
+        assert!(plx_media::player::transport::paused(ps), "the premise: the transport reads Paused");
+        assert!(plx_media::player::claim_hold::owns_pause(), "the premise: the hold owns that pause");
+
+        PlayerForegroundActuator { pa, repause_at: &mut rig.app.repause_at }
+            .before_load(ps, 0, ForegroundClock::Playing);
+
+        assert!(!plx_media::player::transport::paused(ps),
+            "the Load's resume is committed over the hold's loan, as the Load arms its hold from it");
+        plx_media::player::claim_hold::clear();
     }
 
     /// An exit over a parked restore whose Load was refused (`Prepared`) must retire it; main left
@@ -6796,6 +7743,7 @@ mod lifecycle_regression_tests {
             "Replacement",
             "",
             None,
+            "",
         ));
         rig.accept_start();
         assert!(plx_media::route::play_pending());
@@ -6834,7 +7782,7 @@ mod lifecycle_regression_tests {
         if was_player && super::super::bridge::player(&app.pages).is_none() {
             restore_played_entry(app);
         }
-        content_requests(app, &fr);
+        content_requests(app, &mut fr);
         loop_requests(app);
         unsafe { update(app, &mut fr); }
         app.bridge.assert_no_store_jobs_left_for_test();
@@ -6866,18 +7814,19 @@ mod lifecycle_regression_tests {
     /// Deliver the end of the stream to a rig's session, once its engine has stopped changing under
     /// the test. The rig's media URL answers with JSON, so every rig engine's source open fails and
     /// the pump flies a recovery (`land_recovery_flight`: a worker round trip to the fixture, then
-    /// `reload_transcode`, which resets the session and with it `SHARED.ended`) before the engine
-    /// settles on `Error`. That landing is a worker's, so the frame it lands in is timing: an end
-    /// stored while the flight is still out is cleared by the reload in the very frame that would
-    /// have acted on it, and the page never leaves the player. Wait for the flight to land and the
-    /// engine to settle, then store the end.
+    /// `reload_transcode`, which resets the session: it steps `ReadoutEvent::SessionReset`, which
+    /// clears the readout's `ended` and puts its state back to `Idle`) before the engine settles on
+    /// `Error`. That landing is a worker's, so the frame it lands in is timing: an end delivered
+    /// while the flight is still out is cleared by the reload in the very frame that would have
+    /// acted on it, and the page never leaves the player. Wait for the flight to land and the
+    /// engine to settle, then deliver the end.
     fn end_the_stream(app: &mut App, t: &mut u32) {
         poll_until("the rig engine's failed-open recovery never settled", || {
             step(app, t, vec![]);
             !plx_media::route::recovery_flight_outstanding()
                 && plx_media::player::state(&app.player.session) == plx_media::player::PlaybackState::Error
         });
-        plx_media::player::SHARED.ended.store(true, std::sync::atomic::Ordering::Relaxed);
+        deliver_stream_end(&mut app.player.session);
     }
 
     /// `settle` for the frames after BACK from the player to Home: the page dip may wait dark at its
@@ -7118,6 +8067,15 @@ mod lifecycle_regression_tests {
         event
     }
 
+    /// The return-navigation tests start with the dismissal already latched.
+    fn back_from_dismissed_transport(app: &mut App, ms: u32) -> plx_machine::machine::InputEvent<u32> {
+        let loading = plx_media::player::loading(&app.player.session);
+        super::super::bridge::player_mut(&mut app.pages)
+            .expect("the player is on top before Back")
+            .hud.hide(loading);
+        back_key(ms)
+    }
+
     fn detail_arg(sid: plx_plex::plex::ServerId) -> AppArg {
         AppArg::Content(plx_screens::registry::ContentArg::Detail { sid, rk: "1".into() })
     }
@@ -7137,7 +8095,7 @@ mod lifecycle_regression_tests {
         super::super::bridge::open_detail(&mut rig.app.pages, &mut rig.app.bridge, rig.sid, "1", None, None);
         settle(&mut rig.app, &mut t);
         let origin = play_with_a_landing_inside_the_dip(&mut rig, &mut t);
-        let back = back_key(t + 16);
+        let back = back_from_dismissed_transport(&mut rig.app, t + 16);
         step(&mut rig.app, &mut t, vec![back]);
         settle(&mut rig.app, &mut t);
         assert!(
@@ -7167,7 +8125,7 @@ mod lifecycle_regression_tests {
         settle(&mut rig.app, &mut t);
         play_with_a_landing_inside_the_dip(&mut rig, &mut t);
         let reads_before = plx_data::metadata::detail_generation_for_test(rig.app.bridge.metadata_mut().adapter_ref());
-        let back = back_key(t + 16);
+        let back = back_from_dismissed_transport(&mut rig.app, t + 16);
         step(&mut rig.app, &mut t, vec![back]);
         settle(&mut rig.app, &mut t);
         assert!(super::super::bridge::player(&rig.app.pages).is_none(), "premise: BACK left the player");
@@ -7230,7 +8188,7 @@ mod lifecycle_regression_tests {
         super::super::bridge::open_detail(&mut rig.app.pages, &mut rig.app.bridge, rig.sid, "100", None, None);
         settle(&mut rig.app, &mut t);
         rig.app.bridge.run_held_store_jobs_for_test();
-        rig.app.bridge.metadata_mut().pump_detail();
+        rig.app.bridge.metadata_pump_detail();
         settle(&mut rig.app, &mut t);
         let watched = |rig: &mut Rig| rig.app.bridge.metadata_view().current()
             .filter(|d| d.rk == "100")
@@ -7262,7 +8220,7 @@ mod lifecycle_regression_tests {
         poll_until("the episode strip still shows the read the page opened with", || {
             step(&mut rig.app, &mut t, vec![]);
             rig.app.bridge.run_held_store_jobs_for_test();
-            rig.app.bridge.metadata_mut().pump_detail();
+            rig.app.bridge.metadata_pump_detail();
             watched(&mut rig) == Some(("1".into(), true))
         });
         settle(&mut rig.app, &mut t);
@@ -7314,7 +8272,7 @@ mod lifecycle_regression_tests {
     /// Run the held detail fetches (tests do not race a worker) and install what they brought.
     fn land_detail_reads(rig: &mut Rig, t: &mut u32) {
         rig.app.bridge.run_held_store_jobs_for_test();
-        rig.app.bridge.metadata_mut().pump_detail();
+        rig.app.bridge.metadata_pump_detail();
         settle(&mut rig.app, t);
     }
 
@@ -7427,7 +8385,7 @@ mod lifecycle_regression_tests {
         settle(&mut rig.app, &mut t);
         play_with_a_landing_inside_the_dip(&mut rig, &mut t);
         let before = rig.app.bridge.hub_refetches_for_test();
-        let back = back_key(t + 16);
+        let back = back_from_dismissed_transport(&mut rig.app, t + 16);
         step(&mut rig.app, &mut t, vec![back]);
         // The rig has no native engine, so teardown posts no `stopped` report. The engine makes
         // exactly this call (`engine.rs`, `route::scrobble_stop`); it is made here, once BACK's own
@@ -7480,7 +8438,7 @@ mod lifecycle_regression_tests {
         settle(&mut rig.app, &mut t);
         play_with_a_landing_inside_the_dip(&mut rig, &mut t);
         let before = rig.app.bridge.hub_refetches_for_test();
-        let back = back_key(t + 16);
+        let back = back_from_dismissed_transport(&mut rig.app, t + 16);
         step(&mut rig.app, &mut t, vec![back]);
         // As in `hubs_are_refetched_after_the_stop_lands_not_after_a_timer`: the engine's own
         // `scrobble_stop` call, made once BACK's stop has drained. The encoder is registered
@@ -7583,7 +8541,7 @@ mod lifecycle_regression_tests {
         if was_player && super::super::bridge::player(&app.pages).is_none() {
             restore_played_entry(app);
         }
-        content_requests(app, &fr);
+        content_requests(app, &mut fr);
         loop_requests(app);
         unsafe { update(app, &mut fr); }
     }
@@ -7642,7 +8600,7 @@ mod lifecycle_regression_tests {
     /// sampled after each), stopping there.
     fn back_out_to_the_floor(rig: &mut Rig, t: &mut u32) {
         play_with_a_landing_inside_the_dip(rig, t);
-        let back = back_key(*t + 16);
+        let back = back_from_dismissed_transport(&mut rig.app, *t + 16);
         step(&mut rig.app, t, vec![back]);
         plx_media::route::scrobble_stop(&mut rig.app.player.session, Some(("1".into(), 30_000, 60_000)), None);
         for _ in 0..40 {
@@ -7755,7 +8713,7 @@ mod lifecycle_regression_tests {
         // server taking the stop and the app issuing the refetch it owes (the fixture serves one
         // request at a time, so the parked read must come after the stop).
         play_with_a_landing_inside_the_dip(&mut rig, &mut t);
-        let back = back_key(t + 16);
+        let back = back_from_dismissed_transport(&mut rig.app, t + 16);
         step(&mut rig.app, &mut t, vec![back]);
         plx_media::route::scrobble_stop(&mut rig.app.player.session, Some(("1".into(), 30_000, 60_000)), None);
         poll_until("the server never took the stop", || server.stopped.load(Ordering::SeqCst));
@@ -7848,7 +8806,7 @@ mod lifecycle_regression_tests {
         home_with_continue_watching(&mut rig, &mut t);
         server.hold_hubs.store(true, Ordering::SeqCst);
         play_with_a_landing_inside_the_dip(&mut rig, &mut t);
-        let back = back_key(t + 16);
+        let back = back_from_dismissed_transport(&mut rig.app, t + 16);
         step(&mut rig.app, &mut t, vec![back]);
         plx_media::route::scrobble_stop(&mut rig.app.player.session, Some(("1".into(), 30_000, 60_000)), None);
         step(&mut rig.app, &mut t, vec![]);
@@ -7878,7 +8836,7 @@ mod lifecycle_regression_tests {
         home_with_continue_watching(&mut rig, &mut t);
         server.hold_hubs.store(true, Ordering::SeqCst);
         play_with_a_landing_inside_the_dip(&mut rig, &mut t);
-        let back = back_key(t + 16);
+        let back = back_from_dismissed_transport(&mut rig.app, t + 16);
         step(&mut rig.app, &mut t, vec![back]);
         // The stop this exit announced is accounted for, as an exit that announces none leaves it.
         rig.app.return_hold.refetch_issued();
@@ -8131,6 +9089,60 @@ mod lifecycle_regression_tests {
         assert!(super::super::bridge::player(&rig.app.pages).is_some(), "premise: the player is on top");
     }
 
+    /// The real app request and landing must reach the backend reducer, including the source
+    /// failure's automatic retry. The fixture serves JSON at the media URL, so both physical
+    /// opens fail and the common owner eventually makes a terminal error decision.
+    #[test]
+    fn accepted_feed_request_records_recovery_and_terminal_failure() {
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::new() else { return };
+        let mut t = product_transition(&mut rig.app);
+        settle(&mut rig.app, &mut t);
+        rig.request();
+        let request = rig.app.player.session.metric_request().expect("accepted request ID");
+        rig.resolve();
+        rig.accept_start();
+        poll_until("backend request never settled after failed-open recovery", || {
+            step(&mut rig.app, &mut t, vec![]);
+            rig.app.adapters.player.backend_metrics_snapshot()
+                .is_some_and(|summary| summary.outcome.is_some())
+        });
+        let summary = rig.app.adapters.player.backend_metrics_snapshot().unwrap();
+        assert_eq!(summary.id, request, "route acceptance owns the metric identity");
+        assert_eq!(summary.started_at, plx_media::player::attempt_metrics::Tick::Unknown,
+            "the pure request door did not read the adapter's clock");
+        assert_eq!(summary.startup_ms, None, "a delayed drain cannot invent request-to-picture time");
+        assert!(summary.attempt_count >= 2,
+            "the common failed-open recovery must count its later physical Start");
+        assert!(matches!(summary.outcome,
+            Some(plx_media::player::attempt_metrics::RequestOutcome::Failed(_))),
+            "the terminal error decision, rather than a raw Load refusal, finishes the request");
+        assert!(rig.app.adapters.player.backend_metric_notices().any(|notice| matches!(notice,
+            plx_media::player::backend::MetricNotice::Measured(
+                plx_media::player::attempt_metrics::Fx::Finished(done)) if done.id == request)),
+            "the app consumes the runner's terminal metric into bounded local history");
+        // Each Feed attempt that failed is exactly ONE typed record naming Feed and its stage.
+        use plx_media::player::attempt_metrics::{AttemptOutcome, Backend, Incident, Stage};
+        let failed: Vec<_> = rig.app.adapters.player.backend_metric_notices().filter_map(|n| match n {
+            plx_media::player::backend::MetricNotice::Measured(
+                plx_media::player::attempt_metrics::Fx::Incident(record))
+                if matches!(record.incident, Incident::Failed(_)) => Some(*record),
+            _ => None,
+        }).collect();
+        let attempts = summary.recent_attempts.iter().chain(summary.current_attempt.iter());
+        let failed_attempts: Vec<_> = attempts.filter(|a| matches!(a.outcome,
+            Some(AttemptOutcome::Failed(f)) if f.stage != Stage::Release)).map(|a| a.id).collect();
+        assert!(!failed.is_empty());
+        assert!(failed.iter().all(|r| r.backend == Backend::Feed));
+        let mut ids: Vec<_> = failed.iter().map(|r| r.attempt).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), failed.len(), "never two records for one attempt: {failed:?}");
+        let mut expected = failed_attempts.clone();
+        expected.sort();
+        assert_eq!(ids, expected, "every failed attempt has its record");
+    }
+
     /// **The plan's headline test.** Library -> play -> the stream reaches its end -> back on the
     /// Library: the grid tile reads watched, without the page being re-opened, and the origin
     /// server was not scrobbled a second time (the stop it reported made the view count).
@@ -8360,7 +9372,7 @@ mod lifecycle_regression_tests {
         library_with_grid(&mut rig, &mut t, 1);
         play_from_here(&mut rig, &mut t);
         server.hold_reads.store(true, Ordering::SeqCst); // the play's own reads are done
-        let back = back_key(t + 16);
+        let back = back_from_dismissed_transport(&mut rig.app, t + 16);
         step(&mut rig.app, &mut t, vec![back]);
         plx_media::route::scrobble_stop(&mut rig.app.player.session, Some(("1".into(), 150_000, 600_000)), None);
         plx_media::route::drain_scrobble();
@@ -8385,7 +9397,7 @@ mod lifecycle_regression_tests {
         settle(&mut rig.app, &mut t);
         library_with_grid(&mut rig, &mut t, 1);
         play_from_here(&mut rig, &mut t);
-        let back = back_key(t + 16);
+        let back = back_from_dismissed_transport(&mut rig.app, t + 16);
         step(&mut rig.app, &mut t, vec![back]);
         let from = rig.requests.lock().unwrap().len();
         server.hold_stop.store(true, Ordering::SeqCst);
@@ -8424,7 +9436,7 @@ mod lifecycle_regression_tests {
         assert_eq!(resume(&rig), Some(("1".into(), 0)), "premise: the Detail page is loaded, unplayed");
         play_from_here(&mut rig, &mut t);
         server.refuse_stop.store(true, Ordering::SeqCst);
-        let back = back_key(t + 16);
+        let back = back_from_dismissed_transport(&mut rig.app, t + 16);
         step(&mut rig.app, &mut t, vec![back]);
         settle(&mut rig.app, &mut t);
         assert!(rig.app.route().same_instance(&detail_arg(rig.sid)), "premise: Back returned to the Detail page");
@@ -8471,7 +9483,7 @@ mod lifecycle_regression_tests {
         assert!(super::super::bridge::player(&rig.app.pages).is_some(), "premise: still under the player");
         assert_eq!(requests_matching(&rig, "GET /library/metadata/", reads_from), 0, "a read-back went out under the player");
         assert_eq!(rig.app.bridge.hub_refetches_for_test(), refetches, "a hubs refetch started under the player");
-        let back = back_key(t + 16);
+        let back = back_from_dismissed_transport(&mut rig.app, t + 16);
         step(&mut rig.app, &mut t, vec![back]);
         poll_until("the read-back never went out after the player left", || {
             step_and_run_jobs(&mut rig, &mut t);
@@ -8544,7 +9556,7 @@ mod lifecycle_regression_tests {
         let mut t = product_transition(&mut rig.app);
         settle(&mut rig.app, &mut t);
         let origin = play_with_a_landing_inside_the_dip(&mut rig, &mut t);
-        let back = back_key(t + 16);
+        let back = back_from_dismissed_transport(&mut rig.app, t + 16);
         step(&mut rig.app, &mut t, vec![back]);
         settle_after_back(&mut rig.app, &mut t);
         assert!(matches!(rig.app.route(), AppArg::Home));
@@ -8583,10 +9595,12 @@ mod lifecycle_regression_tests {
                 final_seg: true,
             }],
         );
-        plx_media::player::restore_state_for_test(plx_media::player::PlaybackState::Playing as u8);
-        plx_media::player::SHARED
-            .playpos_ns
-            .store(30_000_000_000, std::sync::atomic::Ordering::Relaxed);
+        plx_media::player::swap_state_for_test(&mut rig.app.player.session, plx_media::player::PlaybackState::Playing);
+        publish_feed_fixture_facts(&mut rig.app.player.session, |facts| {
+            facts.position_ns = Some(30_000_000_000);
+            facts.duration_ns = Some(60_000_000_000);
+            facts.status = Some(plx_media::player::PlaybackState::Playing);
+        });
         let mut t = 16;
         // The slot reaches the screen in `update`, which runs after the frame that ticks the
         // countdown — so it takes two frames for the countdown to see it.
@@ -8618,7 +9632,7 @@ mod lifecycle_regression_tests {
         assert_eq!(plx_media::route::up_next(&rig.app.player.session).unwrap().rk, "2");
 
         // No engine in this rig (the state is forced), so nothing recovers under the end.
-        plx_media::player::SHARED.ended.store(true, std::sync::atomic::Ordering::Relaxed);
+        deliver_stream_end(&mut rig.app.player.session);
         let mut fr = Frame::begin(&rig.app.player.session, rig.app.bridge.metadata_view());
         fr.now = t;
         unsafe { playback_tick(&mut rig.app, &mut fr); }
@@ -8644,6 +9658,10 @@ mod lifecycle_regression_tests {
             "inside the credits the tile takes over",
         );
         assert!(!plx_media::route::play_pending(), "the countdown is still running");
+        // The successor's resolve answers at once (only the first request is held), so a worker
+        // scheduled between `playback_tick` and `update` inside one `step` lands and is pumped before
+        // the assertion below: hold its answers, so the request it makes is what is graded.
+        rig.hold_answers();
         t += plx_appkit::up_next::COUNTDOWN_MS;
         step(&mut rig.app, &mut t, vec![]);
         assert!(plx_media::route::play_pending(), "the countdown requests the successor");
@@ -8689,8 +9707,13 @@ mod lifecycle_regression_tests {
     fn playing_live_at(rig: &mut Rig, pos_ms: i64) {
         start_film(rig);
         assert!(rig.app.adapters.player.is_live(), "fixture must create the actual Engine");
-        plx_media::player::SHARED.duration_ns.store(60_000_000_000, Ordering::Relaxed);
-        plx_media::player::SHARED.playpos_ns.store(pos_ms * 1_000_000, Ordering::Relaxed);
+        plx_play_feed::shared::FEED_SHARED.duration_ns.store(60_000_000_000, Ordering::Relaxed);
+        plx_play_feed::shared::FEED_SHARED.playpos_ns.store(pos_ms * 1_000_000, Ordering::Relaxed);
+        publish_feed_fixture_facts(&mut rig.app.player.session, |facts| {
+            facts.duration_ns = Some(60_000_000_000);
+            facts.position_ns = Some(pos_ms * 1_000_000);
+            facts.started = Some(true);
+        });
     }
 
     /// Where E1's `state=stopped` report and its `/:/scrobble` sit in the fixture's request log,
@@ -8796,6 +9819,191 @@ mod lifecycle_regression_tests {
             "E1 is marked watched after its `stopped` report: {:?}",
             rig.requests.lock().unwrap(),
         );
+    }
+
+    // ---- Previous and Next walk the queue, and never rewrite the episode they leave -------------
+    //
+    // The Previous disc used to be a RESTART from five seconds in (a seek to 0 that rewrote the
+    // playhead and the viewOffset of the episode the viewer meant to leave), and was disabled again
+    // before it: a play started fresh had a queue that began at the playing episode, so there was
+    // no episode before it to go to. These play an episode of a three-episode season fresh, the way
+    // a Continue Watching tile or the detail page's Play does, and press the controls.
+
+    /// One episode `n` of the season fixture as a PlayQueue row (ratingKey `n`, queue item `10 + n`).
+    fn season_row(n: usize) -> String {
+        format!(
+            r#"{{"ratingKey":"{n}","playQueueItemID":{},"type":"episode","title":"Episode {n}",
+            "grandparentRatingKey":"50","grandparentTitle":"Show","parentIndex":1,"index":{n},
+            "duration":60000,
+            "Media":[{{"videoCodec":"h264","audioCodec":"aac","width":1280,"height":720,
+            "Part":[{{"id":{n},"key":"/library/parts/{n}/file.mkv","Stream":[
+            {{"id":1,"streamType":1,"codec":"h264"}},
+            {{"id":2,"streamType":2,"codec":"aac","selected":true}}]}}]}}]}}"#,
+            10 + n
+        )
+    }
+
+    /// The fixture's answer to `POST /playQueues` for a show-keyed request (`key=` names the episode
+    /// to start on: the WHOLE season, that episode selected, the episodes before it included) or an
+    /// episode-only one (that episode and the ones after it), and to `GET /playQueues/1` (the whole
+    /// season). `/decision` direct-plays; the timeline and the scrobble answer empty.
+    fn season_body(request: &str) -> String {
+        if request.contains("/decision?") {
+            return queue_body(request, true).to_owned();
+        }
+        if request.contains("/:/") {
+            return r#"{"MediaContainer":{}}"#.into();
+        }
+        let after = |marker: &str| {
+            request.split_once(marker).and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok())
+        };
+        let (first, selected) = if request.starts_with("POST") {
+            match (after("key=%2Flibrary%2Fmetadata%2F"), after("metadata%2F")) {
+                (Some(keyed), _) => (1, keyed),
+                (None, Some(episode)) => (episode, episode),
+                _ => (1, 1),
+            }
+        } else {
+            (1, 1)
+        };
+        let rows: Vec<String> = (first..=3).map(season_row).collect();
+        format!(
+            r#"{{"MediaContainer":{{"machineIdentifier":"lifecycle-fixture","size":{},
+            "playQueueID":1,"playQueueSelectedItemID":{},"playQueueSelectedItemOffset":{},
+            "playQueueTotalCount":{},"Metadata":[{}]}}}}"#,
+            rows.len(),
+            10 + selected,
+            selected - first,
+            rows.len(),
+            rows.join(",")
+        )
+    }
+
+    /// Episode `rk` of the season fixture played FRESH (a show-keyed request, no queue handed over),
+    /// its plan landed and a real Engine over it with the playhead at `pos_ms` of 60 s.
+    fn playing_season_episode_at(rig: &mut Rig, rk: &str, pos_ms: i64) {
+        assert!(plx_media::route::request_play(
+            &mut rig.app.player.session,
+            rig.app.bridge.metadata_mut(),
+            plx_platform::devcaps::caps(),
+            rig.sid,
+            rk,
+            &format!("/library/parts/{rk}/file.mkv"),
+            "h264",
+            "aac",
+            "Episode",
+            "",
+            None,
+            "50",
+        ));
+        rig.entered.recv_timeout(Duration::from_secs(3)).unwrap();
+        rig.release.send(()).unwrap();
+        poll_until("the season fixture's plan did not land", || {
+            plx_media::route::pump_play(&mut rig.app.player.session, rig.app.bridge.metadata_mut()).is_some()
+        });
+        rig.accept_start();
+        frame(&mut rig.app, 16);
+        let _ = plx_platform::tv::launch::take_all();
+        assert!(rig.app.adapters.player.is_live(), "the fixture must create the actual Engine");
+        plx_play_feed::shared::FEED_SHARED.duration_ns.store(60_000_000_000, Ordering::Relaxed);
+        plx_play_feed::shared::FEED_SHARED.playpos_ns.store(pos_ms * 1_000_000, Ordering::Relaxed);
+        publish_feed_fixture_facts(&mut rig.app.player.session, |facts| {
+            facts.duration_ns = Some(60_000_000_000);
+            facts.position_ns = Some(pos_ms * 1_000_000);
+            facts.started = Some(true);
+        });
+    }
+
+    /// The `state=stopped` timeline reports episode `rk` sent, once the stop's worker has finished.
+    fn stop_reports(rig: &Rig, rk: &str) -> Vec<String> {
+        plx_media::route::drain_scrobble();
+        let needle = format!("ratingKey={rk}&");
+        rig.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("/:/timeline") && l.contains(&needle) && l.contains("state=stopped"))
+            .cloned()
+            .collect()
+    }
+
+    /// **Previous goes to the episode before, and the episode it leaves reports where it was.** E2
+    /// of the season is played fresh and the viewer is 30 s into it. The queue the fresh play built
+    /// holds E1, so the Previous disc is enabled (the old disc was a Restart that seeked to 0); a
+    /// press stops E2 at the playhead it really reached (`time=30000`, never a rewound 0 and no
+    /// seek at all) and asks for E1.
+    #[test]
+    fn previous_plays_the_episode_before_and_the_one_it_leaves_reports_its_real_position() {
+        use plx_appkit::player_hud::command::HudCommand;
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::serving_with(|request: &str| season_body(request)) else {
+            eprintln!("SKIPPED previous_plays_the_episode_before_and_the_one_it_leaves_reports_its_real_position: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        playing_season_episode_at(&mut rig, "2", 30_000);
+        let controls = plx_appkit::player_hud::Controls::now(&rig.app.player.session);
+        assert!(controls.previous, "a FRESH play of E2 has E1 before it: {:?}", rig.requests.lock().unwrap());
+        assert!(controls.next, "and E3 after it");
+        let globals = SeekGlobals::set(&mut rig.app, 30_000_000_000, 60_000_000_000);
+
+        perform_on_a_mounted_player(&mut rig.app, HudCommand::Previous, 100);
+
+        assert!(plx_media::route::play_pending(), "Previous asked for the episode before");
+        assert_eq!(globals.seek_to(), -1, "Previous is a queue step: it seeks nowhere");
+        let stops = stop_reports(&rig, "2");
+        assert_eq!(stops.len(), 1, "the outgoing episode was stopped once: {:?}", rig.requests.lock().unwrap());
+        assert!(stops[0].contains("time=30000&"), "it reports the playhead it reached, not 0: {}", stops[0]);
+    }
+
+    /// **The first episode of the queue has no Previous.** E1 of the season, played fresh, is the
+    /// first row: the disc is disabled, and a Previous press (the Previous key reaches the same
+    /// performer) changes nothing: no stop report, no request, no seek.
+    #[test]
+    fn previous_on_the_first_episode_of_the_queue_is_disabled_and_does_nothing() {
+        use plx_appkit::player_hud::command::HudCommand;
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::serving_with(|request: &str| season_body(request)) else {
+            eprintln!("SKIPPED previous_on_the_first_episode_of_the_queue_is_disabled_and_does_nothing: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        playing_season_episode_at(&mut rig, "1", 30_000);
+        let controls = plx_appkit::player_hud::Controls::now(&rig.app.player.session);
+        assert!(!controls.previous, "nothing before the first episode: {:?}", rig.requests.lock().unwrap());
+        assert!(controls.next, "E2 follows");
+        assert!(!controls.enabled(plx_appkit::player_hud::BTN_PREVIOUS), "the disc has no focus stop");
+        assert_eq!(controls.command(plx_appkit::player_hud::BTN_PREVIOUS), None, "and nothing to press");
+        let globals = SeekGlobals::set(&mut rig.app, 30_000_000_000, 60_000_000_000);
+
+        perform_on_a_mounted_player(&mut rig.app, HudCommand::Previous, 100);
+
+        assert!(!plx_media::route::play_pending(), "no episode before E1 to request");
+        assert_eq!(globals.seek_to(), -1, "and it is not a restart either");
+        assert!(stop_reports(&rig, "1").is_empty(), "E1 plays on: {:?}", rig.requests.lock().unwrap());
+    }
+
+    /// **Next still steps forward, and the episode it leaves reports where it was.** The same E2 at
+    /// 30 s: Next stops it at `time=30000` and requests E3.
+    #[test]
+    fn next_plays_the_episode_after_and_the_one_it_leaves_reports_its_real_position() {
+        use plx_appkit::player_hud::command::HudCommand;
+        let _serial = plx_base::testlock::serial();
+        let Some(mut rig) = Rig::serving_with(|request: &str| season_body(request)) else {
+            eprintln!("SKIPPED next_plays_the_episode_after_and_the_one_it_leaves_reports_its_real_position: \
+                lifecycle fixture worker thread could not be spawned");
+            return;
+        };
+        playing_season_episode_at(&mut rig, "2", 30_000);
+        let globals = SeekGlobals::set(&mut rig.app, 30_000_000_000, 60_000_000_000);
+
+        perform_on_a_mounted_player(&mut rig.app, HudCommand::Next, 100);
+
+        assert!(plx_media::route::play_pending(), "Next asked for E3");
+        assert_eq!(globals.seek_to(), -1);
+        let stops = stop_reports(&rig, "2");
+        assert_eq!(stops.len(), 1, "{:?}", rig.requests.lock().unwrap());
+        assert!(stops[0].contains("time=30000&"), "{}", stops[0]);
     }
 }
 
@@ -9025,6 +10233,30 @@ mod frame_publication_tests {
     use crate::app::bridge::Bridge;
 
     #[test]
+    fn autoplay_trailer_publishes_its_clock_and_pause_off_the_player_route() {
+        use plx_media::{player, route};
+        let _serial = plx_base::testlock::serial();
+        let mut bridge = Bridge::for_test(|| 0);
+        let mut session = route::PlaybackSession::IDLE;
+        route::mark_preview_for_test(&mut session);
+        let attempt = route::RouteStartAttempt::fixture();
+        session.begin_attempt_view(attempt, player::attempt_view::Backend::Feed);
+        let mut facts = plx_playback_contract::feed::FeedFacts::default();
+        facts.attempt.position_ns = Some(7_000_000_000);
+        facts.attempt.duration_ns = Some(127_000_000_000);
+        assert!(session.ingest_feed_facts(attempt, facts));
+        publish_frame(&mut bridge, &session, false, Some(true));
+        assert_eq!(player::playpos_ns(bridge.views().session), Some(7_000_000_000));
+        assert_eq!(player::duration_ns(bridge.views().session), Some(127_000_000_000));
+        assert!(bridge.views().transport_paused);
+
+        publish_frame(&mut bridge, &route::PlaybackSession::IDLE, false, None);
+        assert_eq!(player::playpos_ns(bridge.views().session), None);
+        assert_eq!(player::duration_ns(bridge.views().session), None);
+        assert!(!bridge.views().transport_paused);
+    }
+
+    #[test]
     fn an_iteration_publishes_the_replay_pinned_date_and_a_new_one_replaces_it() {
         let mut bridge = Bridge::for_test(|| 0);
         let session = plx_media::route::idle_session_for_test();
@@ -9032,13 +10264,25 @@ mod frame_publication_tests {
         // A replay frame runs on the recorded tick, and with it the pinned date: the same on every
         // run and every day, whatever the wall clock says.
         clock::set_replay(100);
-        publish_frame(&mut bridge, session, false);
+        publish_frame(&mut bridge, session, false, None);
         assert_eq!(bridge.views().today, Some(clock::REPLAY_DATE));
         // The publication is the frame's: the next iteration replaces it, so a midnight is carried.
         bridge.publish_today(Some([2001, 2, 3]));
         assert_eq!(bridge.views().today, Some([2001, 2, 3]));
-        publish_frame(&mut bridge, session, false);
+        publish_frame(&mut bridge, session, false, None);
         assert_eq!(bridge.views().today, Some(clock::REPLAY_DATE), "every iteration publishes anew");
+    }
+
+    #[test]
+    fn viewer_pause_publication_is_addressed_and_retires_with_the_player() {
+        let mut bridge = Bridge::for_test(|| 0);
+        let session = plx_media::route::idle_session_for_test();
+        publish_frame(&mut bridge, session, true, Some(true));
+        assert!(bridge.views().transport_paused);
+        publish_frame(&mut bridge, session, true, None);
+        assert!(!bridge.views().transport_paused, "unknown goal is not a stale Feed pause");
+        publish_frame(&mut bridge, session, false, Some(true));
+        assert!(!bridge.views().transport_paused, "retired player has no viewer goal");
     }
 
     #[test]
@@ -9047,13 +10291,17 @@ mod frame_publication_tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app/run.rs"),
         )
         .expect("read run.rs");
-        const CALL: &str = "        publish_frame(&mut app.bridge, &app.player.session, was_player);";
+        const CALL: &str = "        publish_product_frame(app, was_player);";
         assert_eq!(
             src.lines().filter(|l| *l == CALL).count(),
             1,
             "`publish_frame` must be called exactly once, at the loop body's own depth: unnested, \
              so no route skips the date",
         );
+        let phase = src.split("fn publish_product_frame(").nth(1).expect("the publication phase")
+            .split("fn begin_product_frame(").next().unwrap();
+        assert_eq!(phase.matches("publish_frame(&mut app.bridge, &app.player.session, was_player,").count(), 1);
+        assert_eq!(phase.matches("publish_player_model(app);").count(), 1);
         let call = src.find(CALL.trim_start()).expect("the call");
         let frame = src.find("let supplied = match app.rec.replay_results(").expect("the dispatcher's frame");
         let draw = src.find("let (_vx, _vy, _vw, _vh) = draw(app, fr);").expect("the loop's draw");
@@ -9085,5 +10333,57 @@ mod wake_input_tests {
         ] {
             assert_eq!(wake_input(press, saved), want, "{press:?} over {saved:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod straighten_wiring_tests {
+    //! `present_and_swap` needs a real SDL/GL context, so the straighten pass's place in the frame is
+    //! pinned from the source text, the idiom `video_plane_gate_tests` and `pump_wiring_tests` use.
+
+    /// **The pass is the frame's last draw before the swap, and every readback is before it.** The
+    /// order in `present_and_swap`: the ledger opens (`frame_begin`), the frame draws, the dev capture
+    /// stream reads the framebuffer (and skips a bound frame, which is the only one the pass runs
+    /// on), THEN the pass, THEN the simulator's compositor stand-in, the simulator's two readers
+    /// (frame dump, screenshot) and the swap. A read between the pass and the compositor would see
+    /// the straight buffer; a pass after the swap would straighten an undefined back buffer.
+    ///
+    /// The pass takes the plane's BIT, unnested (it does its own gating on the bit and on whether the
+    /// frame drew), and the simulator's compositor runs on that same bit, so the two run together or
+    /// not at all: a straightened frame no reader may see uncomposited.
+    #[test]
+    fn the_straighten_pass_is_last_before_the_swap_and_after_every_readback() {
+        let whole = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/app/run.rs"),
+        )
+        .expect("read run.rs");
+        let src = whole.split("\n#[cfg(test)]\nmod ").next().expect("the loop's source");
+        const PASS: &str = "        plx_gfx::gfx::straighten::straighten_surface(app.player.video_plane_bound);";
+        assert_eq!(
+            src.lines().filter(|l| *l == PASS).count(),
+            1,
+            "the pass is called exactly once, at `present_and_swap`'s `if fr.present` depth, handed the plane's bit",
+        );
+        assert!(
+            !src.contains("straighten_surface(fr.player)"),
+            "keyed on the plane's bit, not the route: the bound trailer preview is not the player route",
+        );
+        let at = |needle: &str| src.find(needle).unwrap_or_else(|| panic!("`{needle}` is gone from run.rs"));
+        let begin = at("plx_gfx::gfx::straighten::frame_begin();");
+        let draw = at("let (_vx, _vy, _vw, _vh) = draw(app, fr);");
+        let capture = at("crate::capture::tick(fr.now);");
+        let pass = at(PASS.trim_start());
+        let compositor = at("composite_plane_under();\n        }");
+        let dump = at("crate::dev::framedump::after_draw(");
+        let shot = at("crate::shot::maybe_capture(");
+        let swap = at("SDL_GL_SwapWindow(app.win);");
+        assert!(begin < draw, "the ledger opens before the frame draws");
+        assert!(draw < capture && capture < pass, "the capture stream reads before the pass");
+        assert!(pass < compositor, "the simulator's compositor runs after the pass it models");
+        assert!(compositor < dump && compositor < shot, "no reader sees a straight, uncomposited frame");
+        assert!(shot < swap && dump < swap, "…and the pass is done before the swap");
+        // The compositor stand-in sits behind the same bit the pass is handed.
+        let guard = "        #[cfg(feature = \"hostsim\")]\n        if app.player.video_plane_bound {\n            composite_plane_under();";
+        assert!(src.contains(guard), "the simulator composites on exactly the frames the pass straightened");
     }
 }

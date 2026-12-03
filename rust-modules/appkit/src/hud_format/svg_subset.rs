@@ -1587,7 +1587,7 @@ mod tests {
         assert!(chevron.iter().all(|f| f.hint.contains("filled outlines")));
     }
 
-    /// The six assets of `fixtures/reference.plxhud.json`, hand-copied; the test below proves the copies.
+    /// The six assets of `fixtures/reference.plxhud`, hand-copied; the test below proves the copies.
     const EXAMPLE_ASSETS: [(&str, &str); 6] = [
         (
             "subs-bubble",
@@ -1599,7 +1599,7 @@ mod tests {
         ),
         (
             "gear",
-            "<svg viewBox='0 0 24 24'><path d='M10 2h4l1 3 3-1 2 3-2 2v2l2 2-2 3-3-1-1 3h-4l-1-3-3 1-2-3 2-2v-2L4 7l2-3 3 1z'/></svg>",
+            "<svg viewBox='0 0 24 24'><path d='M19.12 10L22.29 10.6L22.29 13.4L19.12 14A7.4 7.4 0 0 1 18.45 15.62L20.27 18.29L18.29 20.27L15.62 18.45A7.4 7.4 0 0 1 14 19.12L13.4 22.29L10.6 22.29L10 19.12A7.4 7.4 0 0 1 8.38 18.45L5.71 20.27L3.73 18.29L5.55 15.62A7.4 7.4 0 0 1 4.88 14L1.71 13.4L1.71 10.6L4.88 10A7.4 7.4 0 0 1 5.55 8.38L3.73 5.71L5.71 3.73L8.38 5.55A7.4 7.4 0 0 1 10 4.88L10.6 1.71L13.4 1.71L14 4.88A7.4 7.4 0 0 1 15.62 5.55L18.29 3.73L20.27 5.71L18.45 8.38A7.4 7.4 0 0 1 19.12 10ZM17.2 12A5.2 5.2 0 1 0 6.8 12A5.2 5.2 0 1 0 17.2 12Z'/></svg>",
         ),
         (
             "eq",
@@ -1617,10 +1617,10 @@ mod tests {
 
     #[test]
     fn the_worked_examples_assets_pass_and_match_the_fixture() {
-        let fixture = include_str!("fixtures/reference.plxhud.json");
+        let fixture = crate::hud_format::fixtures::files("reference");
         for (id, svg) in EXAMPLE_ASSETS {
             assert!(
-                fixture.contains(&format!("\"{id}\": \"{svg}\"")),
+                fixture.iter().any(|file| file.path == format!("assets/{id}.svg") && file.bytes.as_ref() == svg.as_bytes()),
                 "the hand-copy of {id} drifted from the fixture"
             );
             let info = accepts(svg);

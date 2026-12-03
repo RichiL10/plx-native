@@ -1002,7 +1002,8 @@ GET /library/metadata/{rk}?includeMarkers=1&includeChapters=1
 ### Up Next — the `continuous=1` PlayQueue already carries it (verified live 2026-07-29)
 
 There is no "what plays next" endpoint to call: the `POST /playQueues?continuous=1` the app makes
-for **every** playback (§7) returns the show's remaining episodes after the selected one, each a
+for a playback of an item with no show (§7; an episode whose show is not known, a movie) returns
+the show's remaining episodes after the selected one, each a
 **full** `Metadata` row — `thumb`, `parentIndex`/`index`, `duration`, `viewOffset`, `summary`, and
 `Media[0].videoCodec`/`audioCodec` + `Part[0].key`. That is everything both the Up Next card and a
 subsequent direct-play need, so the feature costs zero extra round-trips.
@@ -1013,6 +1014,37 @@ subsequent direct-play need, so the feature costs zero extra round-trips.
 - The queue does **not** span past the available episodes: the last episode a server holds for a
   show returns `playQueueTotalCount: 1`, i.e. no successor. A movie behaves the same way.
 - The POST needs an `X-Plex-Client-Identifier`; without it PMS answers with an empty body.
+
+### A show-keyed PlayQueue — the episodes BEFORE the playing one (spec- and client-derived, NOT yet observed live)
+
+The episode-only request above answers the selected episode and the ones after it with
+`playQueueSelectedItemOffset: 0`; there is **no row before the selected one**, so a queue created
+that way can never serve Previous (the HUD's Previous is `index > 0` of the queue's rows, and an
+episode played fresh from a Continue Watching tile or a detail page started at index 0). The
+`GET /playQueues/{id}` window parameters (`includeBefore`, `center`) only window a queue that
+already holds the rows, so they cannot add predecessors the queue lacks.
+
+For an episode whose show is known the app therefore asks for the queue of the SHOW with the
+episode as its first item to play:
+
+```
+POST /playQueues?type=video&uri=server://{machine}/com.plexapp.plugins.library/library/metadata/{showRk}
+                 &key=/library/metadata/{episodeRk}&shuffle=0&repeat=0      (no `continuous`)
+```
+
+`docs/plex-openapi.json` documents `key` as "the key of the first item to play" and the show URI as
+a valid `uri` (`onDeck` applies to show/season queues); python-plexapi's `PlayQueue.create(show,
+startItem=episode)` sends exactly `uri` + `key`. The answer is expected to hold the show's episodes
+in order with the keyed one selected (`playQueueSelectedItemID`/`Offset` on it). **That response
+shape has not been observed on a live server** (no PMS was probed for this change), so the app
+trusts it only when the selected row IS the requested episode on this server; a server that
+ignores `key` (and answers the first episode, or the show itself), refuses it, or does not answer
+costs one extra round trip (and an unused show queue left on the server): the app then asks the
+episode-only request above, as it always did. When the offset says
+rows precede the selected one but the answer's window opens on it, the existing window read
+(`GET /playQueues/{id}?center=…`, `queue_window.rs`) is spent once to fetch them. To verify live
+(owner's TV or a mock-free read-only probe): play an episode from the middle of a season and read
+the `playQueueSelectedItemOffset` and the first row of the log's queue line.
 
 ### Show chain (verified against a show, ratingKey 1857)
 
@@ -1146,6 +1178,52 @@ Verified live:
 |---|---|
 | `width=420&height=236&url=/library/metadata/1/art/...` | 200, `image/jpeg`, 420×236, 29 KB |
 | `width=300&height=450&url=/library/metadata/1/thumb/...` | 200, `image/jpeg`, 300×450, 36 KB |
+
+### Hub rows carry `Image[]`, with a stamped clearLogo (measured 2026-11-09, PMS 1.43.5.11079, Guest)
+
+`GET /hubs/continueWatching` and `GET /hubs/sections/{id}` (the `movie.inprogress.N` and
+`tv.inprogress.N` hubs) put the same `Image[]` on every row that `GET /library/metadata/{rk}`
+does (see `docs/plex-api.md`, "Artwork"). Each entry is `{type, url, alt}`; `alt` is the title.
+Every url is a server-relative path with the item's **update stamp** as its last segment:
+
+```
+coverPoster       /library/metadata/<rk>/thumb/<ts>
+background        /library/metadata/<rk>/art/<ts>
+clearLogo         /library/metadata/<rk>/clearLogo/<ts>
+backgroundSquare  /library/metadata/<rk>/squareArt/<ts>
+snapshot          /library/metadata/<episode rk>/thumb/<ts>      (episodes only)
+```
+
+The app uses the stamped clearLogo path for both hero logos and baked cards, so a replacement
+uses a new cache key as soon as updated metadata lands. When the server omits the image list,
+the app can still look up a logo via `/library/metadata/{rk}/clearLogo`. **An episode's `Image[]` names its SHOW's
+rating key** for `coverPoster`, `background`, `clearLogo` and `backgroundSquare` (the row's own
+`ratingKey` 732, the show's 605, in the probe), and only `snapshot` is the episode's own: the
+episode's `thumb` still. A movie row has no `snapshot`. Every row of the probe (4 movies and 1
+episode in Continue Watching) had `clearLogo`, `background` and `coverPoster`; none had a
+`coverArt` (that type exists only on the Discover provider, which PMS does not serve). Whether a
+title without a logo omits the entry or carries an empty url was not observed. A parser must
+treat an absent entry as "none".
+
+The row's `guid` is `plex://movie/<24 hex>` for a movie and `plex://episode/<24 hex>` for an
+episode; the episode's `grandparentGuid` is `plex://show/<24 hex>` (the catalog id of its show).
+
+### An absolute Discover image URL through the transcoder (measured 2026-11-09, PMS 1.43.5.11079, Guest)
+
+A Discover `coverArt` is an absolute URL on `https://metadata-static.plex.tv` (or, for a localized
+cover, `https://image.tmdb.org`; `docs/plex-api.md`). The PMS photo transcoder takes it as `url=` like
+a headshot and fetches it server-side:
+
+| request (`minSize=1`, `url=` the urlencoded absolute coverArt) | result |
+|---|---|
+| `width=420&height=236`, source 1920x1080 | 200, `image/jpeg`, **420x236**, 22 KB (source 263 KB) |
+| `width=420&height=236`, source 3840x2160 (three titles) | 200, `image/jpeg`, **420x236**, 12 to 28 KB (source 0.5 to 1.5 MB) |
+| the same without `minSize` | 200, identical bytes (a 16:9 source at a 16:9 box) |
+
+All four were 16:9 sources, so the box was filled exactly; whether a non-16:9 cover overshoots
+(`minSize=1`, above) was not probed. The request carries the PMS token only, never the Discover
+token. A raw GET of the same absolute URL from the dev Mac also answered 200 with no credential,
+at the full source size.
 
 ### Raw (no transcode wrapper) — verified, do NOT use for grids
 
@@ -1755,3 +1833,68 @@ only `size`.
 - One JSON shape covers movie/show/season/episode; parse the field table in §2 with all-optional semantics.
 - Every image through `/photo/:/transcode` at exact card size; never raw `thumb`.
 - Direct play = `Media[].Part[].key` + token; server supports byte ranges.
+
+## Viewer marker capabilities (`GET /api/v2/features` on plex.tv)
+
+Evidence checked 2026-11-04: Plex Web 4.163.0's
+[public implementation](https://app.plex.tv/desktop/js/main-8792-0fadf59092c873ab638b-plex-4.163.0-8246fd2.js)
+(module 11090, UserFeatureCollection) reads `/api/v2/features` under the active viewer credential.
+Modules 7278 and 77948 select its feature IDs; module 22701 defines `intro-markers` and
+`credits-markers`, which the player uses to filter library markers. The response is a bare
+array of `{ "id": "…", "uuid": "…" }` records. `uuid` identifies the feature, not a viewer.
+A public unauthenticated read with a synthetic client identifier returned a valid list without
+either marker capability. An empty list is a valid denial; a malformed response is unavailable.
+
+**`pass` in this list grants both.** An account with an active Plex Pass, read on a webOS 10 set
+on 2026-11-05, listed 109 features including `pass` and neither `intro-markers` nor
+`credits-markers`, so both settings were hidden from a Pass holder watching on that account. The
+list is read with the viewer's credential, so `pass` there is the Pass plex.tv reports for the
+viewer (their own, or, unmeasured, their Plex Home's), never a shared server owner's. Only the
+Pass holder's own account was measured.
+
+[Plex's intro documentation](https://support.plex.tv/articles/skip-content/) and
+[credits documentation](https://support.plex.tv/articles/credits-detection/) tie skipping to the
+player's viewer or that viewer's eligible Plex Home, rather than an unrelated server owner's Pass.
+Do not infer either grant from PMS `myPlexSubscription`, generic account subscription activity,
+or membership in some server owner's Home; `pass` in the viewer-credential `/api/v2/features`
+list above is the one subscription signal accepted.
+
+**A managed Home profile also takes its Home administrator's grants (owner decision, 2026-11-11).**
+A managed profile's own `/api/v2/features` list was expected to lack `pass` (the one managed
+profile measured, a Guest, had no Plex Pass: `docs/watchlist-plan.md`, INPUT 2), which hid both
+settings on a managed profile of a Pass household. **The real managed account's feature list and
+its `/api/v2/user` answer were never observed**; the rule below is the owner's policy, not a
+measurement, and the `marker-grants:` event-log line (`seat=member`, grants or the error's name)
+is how a report will say what plex.tv actually answered.
+`PreferenceRequest::load_marker_access_in_home` reads the seated member as above; when either
+grant is missing (or the member's own read failed other than as stale), and
+`PreferenceRequest::home_admin_marker_request` accepts the seat, it reads the **administrator's**
+`/api/v2/user` and `/api/v2/features` with the stored account token (`Session::account_token`) and
+ORs the administrator's grants in. The seat is accepted only when the stored session's seated
+profile is a roster-listed NON-administrator, the roster names exactly one administrator with an
+identity, and the captured request's account stamp matches the stored account token; the
+administrator's `/api/v2/user` must match that roster identity (a stranger's answer is refused
+and the member's own answer stands). The administrator's grants only add to the member's own,
+never replace them, and a failed read leaves the member's answer as it was. The account token is
+used for these two GETs only: never for a write or a preference save, and
+`session::plex_tv_credential`'s rule for everything else (a managed profile never borrows the
+owner's or the PMS token) is untouched. The request keeps the seat's key, so a landing is fenced to
+the profile it was made for.
+
+`PreferenceRequest::load_marker_access` first verifies `/api/v2/user` with the captured viewer
+credential, requiring at least one known ID/UUID to match and neither to conflict, then reads
+`/api/v2/features` with the same credential. Profile replacement before or after either read
+refuses its result. The runner coalesces requests per seated identity and uses the account cache's
+five-minute success lifetime and 45-second failure cooldown, but only to SCHEDULE the next read: what
+`AccessState::view` publishes as the independent intro/credits frame inputs is the last SETTLED
+answer for the seat. A stale answer, a re-read in flight and a failed re-read all keep those settled
+grants, so a Settings row or an automatic offer never drops out and returns while the viewer sits on
+it; only a landed successful answer replaces them, and another seat clears them. A seat with no
+answer yet has no grants. It never logs a response body or credentials.
+
+An implicit owner (no Home profile selected) keeps its original blank profile key. Marker access
+uses the unique admin roster identity only when the captured credential is the same account token,
+the account stamp matches, and the stored session confirms that implicit owner. The `/api/v2/user`
+response must match that roster identity before the features read. Missing or ambiguous owner proof
+leaves marker access unavailable; selected profiles never borrow an owner identity for their OWN
+read (the Home administrator's feature list is a separate, additional read, above).

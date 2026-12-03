@@ -426,6 +426,52 @@ fn belarusian_long_month_day_captions_take_the_genitive() {
 }
 
 #[test]
+fn catalan_month_day_captions_use_format_and_standalone_month_names() {
+    let cx = LocaleContext::resolve(Preference::Ca, None, None, None, None);
+
+    let medium = [
+        "12 de gen.",
+        "12 de febr.",
+        "12 de març",
+        "12 d’abr.",
+        "12 de maig",
+        "12 de juny",
+        "12 de jul.",
+        "12 d’ag.",
+        "12 de set.",
+        "12 d’oct.",
+        "12 de nov.",
+        "12 de des.",
+    ];
+
+    let long = [
+        "12 de gener",
+        "12 de febrer",
+        "12 de març",
+        "12 d’abril",
+        "12 de maig",
+        "12 de juny",
+        "12 de juliol",
+        "12 d’agost",
+        "12 de setembre",
+        "12 d’octubre",
+        "12 de novembre",
+        "12 de desembre",
+    ];
+
+    for month in 1..=12 {
+        let i = usize::from(month - 1);
+        assert_eq!(cx.month_day(month, 12, MonthWidth::Medium).as_deref(), Some(medium[i]));
+        assert_eq!(cx.month_day(month, 12, MonthWidth::Long).as_deref(), Some(long[i]));
+    }
+
+    // Independent month names must not include the preposition.
+    assert_eq!(cx.month_short(1).as_deref(), Some("gen."));
+    assert_eq!(cx.month_short(4).as_deref(), Some("abr."));
+    assert_eq!(cx.month_year(2024, 1).as_deref(), Some("gen. de 2024"));
+}
+
+#[test]
 fn pseudo_locale_month_day_captions_follow_english() {
     let pseudo = LocaleContext::pseudo_for_test();
     assert_eq!(pseudo.month_day(3, 12, MonthWidth::Medium).as_deref(), Some("12 Mar"));
@@ -878,6 +924,50 @@ fn month_year_names_the_month_stand_alone_where_the_language_declines_it() {
 fn today_is_a_calendar_date_from_the_wall_clock() {
     let [year, month, day] = local_calendar_today().expect("a representable date");
     assert!(year >= 2026 && (1..=12).contains(&month) && (1..=31).contains(&day));
+}
+
+#[test]
+fn time_of_day_respects_the_format_locale_and_clock_override() {
+    let locale = |fmt, clock| LocaleContext::resolve(Preference::Es, None, Some(fmt), clock, None);
+    let us = locale("en-US", None);
+    assert_eq!(us.time_of_day([21, 45]).as_deref(), Some("9:45\u{202f}PM"));
+    assert_eq!(locale("en-GB", None).time_of_day([21, 45]).as_deref(), Some("21:45"));
+    assert_eq!(locale("en-US", Some("24")).time_of_day([21, 45]).as_deref(), Some("21:45"));
+    let twelve = locale("en-US", Some("12"));
+    assert_eq!(twelve.time_of_day([0, 0]).as_deref(), Some("12:00\u{202f}AM"));
+    assert_eq!(twelve.time_of_day([12, 0]).as_deref(), Some("12:00\u{202f}PM"));
+    assert_eq!(twelve.time_of_day([24, 0]), None);
+    assert_eq!(twelve.time_of_day([1, 60]), None);
+}
+
+#[test]
+fn local_clock_time_uses_the_os_timezone_and_checks_time_t_range() {
+    const CHILD: &str = "PLX_LOCAL_CLOCK_TIME_CASE";
+    if std::env::var(CHILD).is_ok() {
+        // 2026-11-09 10:19:04 UTC; Europe/Madrid is 11:19 at this instant.
+        assert_eq!(local_clock_time(1_794_219_544), Some([11, 19]));
+        // Spring-forward: 01:59:59 CET is followed by 03:00 CEST.
+        assert_eq!(local_clock_time(1_774_745_999), Some([1, 59]));
+        assert_eq!(local_clock_time(1_774_746_000), Some([3, 0]));
+        let twelve = LocaleContext::resolve(Preference::En, None, Some("en-US"), Some("12"), None);
+        assert_eq!(local_clock_time(1_774_745_999).and_then(|time| twelve.time_of_day(time)).as_deref(), Some("1:59\u{202f}AM"));
+        assert_eq!(local_clock_time(1_774_746_000).and_then(|time| twelve.time_of_day(time)).as_deref(), Some("3:00\u{202f}AM"));
+        // Fall-back: 02:59:59 CEST is followed by 02:00 CET.
+        assert_eq!(local_clock_time(1_792_889_999), Some([2, 59]));
+        assert_eq!(local_clock_time(1_792_890_000), Some([2, 0]));
+        assert_eq!(local_clock_time(0), None);
+        assert_eq!(local_clock_time(-1), None);
+        assert_eq!(local_clock_time(i64::MAX), None);
+        return;
+    }
+    let name = format!("{}::local_clock_time_uses_the_os_timezone_and_checks_time_t_range",
+        module_path!().split_once("::").unwrap().1);
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--test-threads=1"])
+        .env("TZ", "Europe/Madrid").env(CHILD, "1").output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && stdout.contains("1 passed"),
+        "local clock time failed under Europe/Madrid:\n{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]

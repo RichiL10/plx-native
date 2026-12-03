@@ -62,7 +62,7 @@ fn draw_player_title(
 /// `title_right` reported, frozen in `classic-title-right.golden.tsv`.
 fn compiled_title_right(compiled: &crate::hud_format::compile::Compiled, slot: ControlSlot) -> f32 {
     use crate::hud_format::compile::DrawOp;
-    let (state, skip) = frame_state(compiled, slot, true, false).expect("classic has a state for every slot");
+    let (state, skip) = frame_state(compiled, 0, slot, true, false).expect("classic has a state for every slot");
     state
         .skip_variant(skip)
         .ops
@@ -85,13 +85,13 @@ fn long_hud_titles_fit_before_every_control_slot() {
         let compiled = super::loaded::load_classic("test", plx_platform::i18n::current(), measure).compiled;
         let slots = [
             ControlSlot::Discs(Controls::NONE),
-            ControlSlot::Discs(Controls { previous: true, next: true, restart: true }),
+            ControlSlot::Discs(Controls { previous: true, next: true }),
             slot_for(Some(marker(MarkerKind::Intro, false)), false, NextEpisodeMode::Countdown),
             slot_for(Some(marker(MarkerKind::Credits, true)), true, NextEpisodeMode::Countdown),
         ];
         for slot in slots {
             let right = compiled_title_right(&compiled, slot);
-            let items = geometry(&compiled, slot, true, false).items;
+            let items = geometry(&compiled, 0, slot, true, false).items;
             let mut row = HudMotion::new();
             for focused in 0..slot.items() {
                 for _ in 0..30 {
@@ -223,6 +223,7 @@ const FM: plx_ui::fixture::FixtureMeasure = plx_ui::fixture::FixtureMeasure;
 /// the presenting side's (`app::run::prepare_window`), ahead of the clear.
 #[test]
 fn the_transport_clocks_are_rasterised_before_the_draw_and_one_second_ahead() {
+    let _locale = plx_platform::i18n::language_on_this_thread_for_test(plx_platform::i18n::Preference::En);
     let _g = plx_base::testlock::serial();
     plx_gfx::text::reset_prewarm_for_test();
     let sz = theme::size::CAPTION;
@@ -268,6 +269,27 @@ fn the_transport_clocks_are_rasterised_before_the_draw_and_one_second_ahead() {
     plx_ui::panel_motion::PanelMotion::drain_queued_text_for_test();
     assert!(plx_gfx::text::prewarm_resident_for_test(b"-0:00", sz, 0));
     assert!(plx_gfx::text::prewarm_resident_for_test(b"2:05", sz, 1));
+
+    // The countdown keeps its next second warm. The separator and time are independent runs.
+    plx_gfx::text::reset_prewarm_for_test();
+    let with_end = HudModel {
+        playpos_ns: pos,
+        duration_ns: dur,
+        end_time: Some([22, 35]),
+        ..HudModel::default()
+    };
+    warm.queue(&with_end);
+    while plx_gfx::text::prewarm_pending() {
+        plx_ui::panel_motion::PanelMotion::drain_queued_text_for_test();
+    }
+    let time = plx_platform::i18n::current().time_of_day([22, 35]).unwrap();
+    for text in [b"-0:36".as_slice(), b"-0:35".as_slice(), "\u{b7}".as_bytes(), time.as_bytes()] {
+        assert!(
+            plx_gfx::text::prewarm_resident_for_test(text, sz, 0),
+            "{} was not prewarmed",
+            String::from_utf8_lossy(text),
+        );
+    }
     plx_gfx::text::reset_prewarm_for_test();
 }
 
@@ -318,7 +340,7 @@ const DUR: i64 = 1_000;
 
 /// The classic discs' rects, as the compile reports them (what the page places and hit-tests from).
 fn disc_rects() -> [Option<Rect>; MAX_ROW_ITEMS] {
-    geometry(&super::loaded::classic_for_test(), ControlSlot::Discs(Controls::NONE), false, false).items
+    geometry(&super::loaded::classic_for_test(), 0, ControlSlot::Discs(Controls::NONE), false, false).items
 }
 
 /// **Q5: the discs stand `CONTROL_GAP` (20) apart, not the old 22**, and the row's width is the three discs
@@ -337,11 +359,11 @@ fn the_control_row_gap_is_the_shared_control_gap() {
 #[test]
 fn the_bottom_tabs_stand_one_sm_apart_and_are_drawn_where_they_are_hit() {
     let compiled = super::loaded::classic_for_test();
-    let two = geometry(&compiled, ControlSlot::Discs(Controls::NONE), true, false).tabs;
+    let two = geometry(&compiled, 0, ControlSlot::Discs(Controls::NONE), true, false).tabs;
     let (info, chapters) = (two[0].expect("Info"), two[1].expect("Chapters"));
     assert_eq!(info.x, SB_X);
     assert_eq!(chapters.x - (info.x + info.w), theme::space::SM);
-    let one = geometry(&compiled, ControlSlot::Discs(Controls::NONE), false, false).tabs;
+    let one = geometry(&compiled, 0, ControlSlot::Discs(Controls::NONE), false, false).tabs;
     assert_eq!(one[0], Some(info), "with no chapters there is one pill, at the same place");
     assert_eq!(one[1], None, "…and no second");
 }
@@ -519,26 +541,84 @@ fn assert_rect(r: Rect, x: f32, y: f32, w: f32, h: f32) {
     );
 }
 
-/// **Every tone has an ink, the first is the white every earlier build drew, and each rung
-/// under it is strictly darker** — the ladder's whole promise is "down is dimmer", and the
-/// table is indexed by position, so a rung added to `SubtitleTone::LADDER` without an ink
-/// here would silently draw white. Opaque and achromatic throughout: a tone gives up light,
-/// never coverage (the outline depends on it) and never hue (it tints image subtitles).
+/// **Every tone has a tint, the first is the white every earlier build drew, and each GREY
+/// under it is strictly darker** — the greys' whole promise is "down is dimmer", and the table
+/// is indexed by position, so a rung added to `SubtitleTone::LADDER` without a tint here would
+/// silently draw white. Opaque and achromatic throughout: a tint gives up light, never coverage
+/// (the outline depends on it) and never hue, because it multiplies the pixels of a picture
+/// subtitle or an authored ASS script. A COLOUR rung (yellow) is therefore the identity tint:
+/// its colour is `text_rgb8`, applied where the text is made.
 #[test]
-fn the_subtitle_tones_are_a_strictly_darkening_opaque_grey_ladder_from_white() {
+fn the_subtitle_tints_are_a_strictly_darkening_opaque_grey_ladder_from_white() {
     use plx_plex::plex::session::SubtitleTone;
     assert_eq!(theme::SUBTITLE_INKS.len(), SubtitleTone::LADDER.len());
-    assert_eq!(subtitle_ink_for(SubtitleTone::White), [1.0, 1.0, 1.0, 1.0]);
+    assert_eq!(subtitle_tint_for(SubtitleTone::White), [1.0, 1.0, 1.0, 1.0]);
     let mut prev = f32::MAX;
     for tone in SubtitleTone::LADDER {
-        let ink = subtitle_ink_for(tone);
-        assert!(ink[0] == ink[1] && ink[1] == ink[2], "{tone:?} has a hue");
-        assert_eq!(ink[3], 1.0, "{tone:?} is not opaque");
-        assert!(ink[0] < prev, "{tone:?} is not darker than the rung above it");
-        prev = ink[0];
+        let tint = subtitle_tint_for(tone);
+        assert!(tint[0] == tint[1] && tint[1] == tint[2], "{tone:?} has a hue");
+        assert_eq!(tint[3], 1.0, "{tone:?} is not opaque");
+        if tone.text_rgb8().is_some() {
+            assert_eq!(tint, [1.0, 1.0, 1.0, 1.0], "{tone:?} is a colour: it must not tint authored pixels");
+            continue;
+        }
+        assert!(tint[0] < prev || prev == f32::MAX, "{tone:?} is not darker than the grey above it");
+        prev = tint[0];
     }
     // the darkest rung still has to be READ over the 0.85 black outline it is drawn on
     assert!(prev > 0.25, "the darkest tone has sunk into its own outline");
+}
+
+/// **The theme's caption colours are the plex palette**: `SubtitleTone::text_rgb8` (what media's
+/// synthesized header paints) and the ink `theme::SUBTITLE_INKS` draws the client's own caption text
+/// with are one colour, for every colour rung. A retuned code in either place fails here.
+#[test]
+fn the_theme_caption_inks_are_tied_to_the_plex_palette() {
+    use plx_plex::plex::session::SubtitleTone;
+    let mut colours = 0;
+    for tone in SubtitleTone::LADDER {
+        if let Some([r, g, b]) = tone.text_rgb8() {
+            assert_eq!(subtitle_ink_for(tone), plx_gfx::gfx::tokens::rgb8(r, g, b), "{tone:?}");
+            colours += 1;
+        }
+    }
+    assert_eq!(colours, 1, "a new colour rung gets its theme ink and this tie");
+}
+
+/// **The colour pick reaches the caption draw call.** The client's own drawn caption (the fault
+/// message, the sidecar failure notice) takes the palette colour for its glyph ink, white by
+/// default and the grey rung for a grey, and every line keeps the dark outline runs under it that
+/// keep it readable on a bright or HDR scene. The bitmap tint stays the identity for a colour, so
+/// the tint never recolours an authored ASS script or a picture subtitle (an authored script takes the colour in its header instead, `player::ass_ink`).
+#[test]
+fn the_drawn_caption_takes_the_viewers_colour_and_keeps_its_outline() {
+    use plx_plex::plex::session::SubtitleTone;
+    let ink_runs = |tone: SubtitleTone| {
+        let mut model = HudModel::default();
+        model.sub_tone = tone;
+        plx_ui::draw_census::capture_runs(|| {
+            plx_ui::record_walk(|| draw_subtitle_message("Hello", false, HudBand::CLASSIC, &model, &FM))
+        })
+    };
+    let rgb = |c: [u8; 3]| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, 1.0];
+    let yellow = SubtitleTone::Yellow.text_rgb8().expect("yellow is a colour rung");
+    for (tone, want) in [
+        (SubtitleTone::White, [1.0, 1.0, 1.0, 1.0]),
+        (SubtitleTone::Yellow, rgb(yellow)),
+        (SubtitleTone::Grey, theme::SUBTITLE_INKS[SubtitleTone::Grey.index() as usize]),
+    ] {
+        let runs = ink_runs(tone);
+        assert_eq!(runs.len(), 5, "{tone:?}: four outline runs and the glyph run");
+        assert_eq!(runs.last().unwrap().ink, want, "{tone:?}: the glyph ink");
+        for outline in &runs[..4] {
+            assert_eq!(outline.ink, theme::scrim_black(0.85), "{tone:?}: the outline stays");
+        }
+    }
+    let mut model = HudModel::default();
+    model.sub_tone = SubtitleTone::Yellow;
+    assert_eq!(subtitle_tint(&model), [1.0, 1.0, 1.0, 1.0], "a colour never tints a bitmap");
+    model.sub_tone = SubtitleTone::DarkGrey;
+    assert_eq!(subtitle_tint(&model), theme::SUBTITLE_INKS[SubtitleTone::DarkGrey.index() as usize], "a grey still dims it");
 }
 
 /// A 1080p-authored PGS rect must land EXACTLY where it always did — the scale is identity,
@@ -772,18 +852,17 @@ fn an_audio_pick_rebuild_reads_switching_audio_and_nothing_else_does() {
 }
 
 /// A paused session that is doing no work, driven through the state the HUD really reads
-/// (`player::state` over the published `pb_state`, which `pump::paused_and_idle` sets to
-/// `Paused`): no centred read-out, no transport spinner, and the paused transport (not
-/// "playing").
+/// (`player::state` over the session's readout, which derives `Paused` from its own Pause and
+/// `pump::nothing_in_flight`): no centred read-out, no transport spinner, and the paused transport
+/// (not "playing").
 #[test]
 fn a_paused_idle_session_with_no_picture_draws_the_paused_transport_not_a_busy_surface() {
     let _g = plx_base::testlock::serial();
-    let ps = plx_media::route::PlaybackSession::IDLE;
-    let was = plx_media::player::swap_state_for_test(S::Paused);
+    let mut ps = plx_media::route::PlaybackSession::IDLE;
+    plx_media::player::swap_state_for_test(&mut ps, S::Paused);
     let st = plx_media::player::state(&ps);
     let busy = busy_surface_with(&ps, st, false, false);
     let playing = plx_media::player::is_playing(&ps);
-    plx_media::player::restore_state_for_test(was);
     assert_eq!(st, S::Paused);
     assert_eq!(busy, Busy::None);
     assert!(!playing, "the transport shows its paused glyph");
@@ -1050,11 +1129,10 @@ fn paused_shows_pause_and_outranks_a_live_resume_clock() {
     );
 }
 
-/// Direction comes from the POSITIONS, not from a keycode — which is what makes one expression
-/// cover the three ways the playhead travels. A live scrub is not busy (the pipeline is still
-/// playing the old position), so `scrubbing` has to be its own input.
+/// Direction comes from the POSITIONS of a LIVE scrub, not from a keycode. A live scrub is not busy
+/// (the pipeline is still playing the old position), so `scrubbing` has to be its own input.
 #[test]
-fn travel_direction_is_read_off_the_positions() {
+fn travel_direction_is_read_off_the_positions_of_a_live_scrub() {
     // LEFT/RIGHT scrub preview, while playing: not busy at all
     assert_eq!(
         transport_mark(false, Busy::None, true, 52 * S, 42 * S, None),
@@ -1064,14 +1142,14 @@ fn travel_direction_is_read_off_the_positions() {
         transport_mark(false, Busy::None, true, 32 * S, 42 * S, None),
         TransportMark::Rewind
     );
-    // a chapter/marker hop or a rapid-seek burst: scrub cleared, the seek in flight, the frozen
-    // playhead sitting at the target while the published position is still where we left
+    // the pipeline busy under a live scrub (a re-buffer while the viewer is still moving the target)
+    // does not take the direction away
     assert_eq!(
-        transport_mark(false, Busy::Transport, false, 600 * S, 42 * S, None),
+        transport_mark(false, Busy::Transport, true, 600 * S, 42 * S, None),
         TransportMark::FastForward
     );
     assert_eq!(
-        transport_mark(false, Busy::Transport, false, 5 * S, 42 * S, None),
+        transport_mark(false, Busy::Transport, true, 5 * S, 42 * S, None),
         TransportMark::Rewind
     );
 }
@@ -1085,20 +1163,28 @@ fn a_paused_scrub_still_reads_as_travel() {
         TransportMark::Rewind
     );
     assert_eq!(
-        transport_mark(true, Busy::Transport, false, 90 * S, 42 * S, None),
+        transport_mark(true, Busy::None, true, 90 * S, 42 * S, None),
         TransportMark::FastForward
     );
 }
 
-/// What the spinner was narrowed TO. `Busy::Transport` is two facts — the seek the user asked
-/// for, and a re-buffer nobody asked for — and the direction glyph can only speak for the
-/// first. So the spinner keeps every busy frame with no direction in it, and gives up the ones
-/// that have one.
+/// What the spinner is. `Busy::Transport` is two facts: the seek the user committed, and a re-buffer
+/// nobody asked for. Both read the one loading sign: a direction glyph belongs to a LIVE scrub only, so
+/// no busy frame, whichever way its target lies from the playhead, reads `<<` or `>>`.
 #[test]
-fn the_spinner_keeps_only_the_busy_frames_with_no_direction() {
+fn every_busy_transport_frame_reads_the_spinner_whichever_way_the_target_lies() {
     // a mid-play re-buffer: busy, but the playhead is not going anywhere
     assert_eq!(
         transport_mark(false, Busy::Transport, false, 42 * S, 42 * S, None),
+        TransportMark::Working
+    );
+    // a committed seek whose frozen target is AHEAD of the published playhead, and one BEHIND it
+    assert_eq!(
+        transport_mark(false, Busy::Transport, false, 600 * S, 42 * S, None),
+        TransportMark::Working
+    );
+    assert_eq!(
+        transport_mark(false, Busy::Transport, false, 5 * S, 42 * S, None),
         TransportMark::Working
     );
     // the prime→first-frame tail of a landed seek, once the published position has caught up
@@ -1144,15 +1230,95 @@ fn the_play_mark_expires_and_a_never_resumed_session_has_none() {
     );
 }
 
-/// A resume the user asked for while the playhead is also travelling: the travel is the newer
-/// fact and the slot is one glyph, so it wins. (This is the frame after a paused scrub commits
-/// — `commit_seek` drops `paused` to let the pipeline prime the new position.)
+/// A live scrub's travel outranks the resume mark (the slot is one glyph and the travel is the newer
+/// fact), and a COMMITTED seek's spinner outranks it too: the frame after a paused scrub commits
+/// (`commit_seek` drops `paused` to let the pipeline prime the new position) reads the loading sign, not
+/// a direction and not the play mark.
 #[test]
 fn travel_outranks_the_resume_mark() {
     assert_eq!(
-        transport_mark(false, Busy::Transport, false, 90 * S, 42 * S, Some(0)),
+        transport_mark(false, Busy::None, true, 90 * S, 42 * S, Some(0)),
         TransportMark::FastForward
     );
+    assert_eq!(
+        transport_mark(false, Busy::Transport, false, 90 * S, 42 * S, Some(0)),
+        TransportMark::Working
+    );
+}
+
+/// **A committed seek reads the loading sign until it lands, whichever way it goes** (v0.10.0-rc1 owner report:
+/// "when I click after back seeking in HUD, the >> icon shows up instead of play"; the owner's decision: the
+/// loading sign, not `<<`/`>>`, not play/pause). Once the seek is in flight the published playhead is not where
+/// the viewer left: a reload publishes no position at all until its first frame (`HudModel::playpos_ns` maps
+/// that to 0) and a keyframe landing sits before the target, so no direction read from it can be trusted. A
+/// LIVE scrub keeps its direction, and the first frame after the landing is the ordinary state mark.
+#[test]
+fn a_committed_seek_reads_the_loading_sign_until_it_lands() {
+    let min = 60 * S;
+    // one frame of the draw's sequence: the model goes in, the bar's mark comes out
+    let frame = |model: &HudModel, busy: Busy, since_play: Option<u32>| {
+        Playbar::live(model, busy, GROUP_SCRUB, since_play, 0).mark
+    };
+    let mut model = HudModel::default();
+    model.duration_ns = 60 * min;
+    // playing at 45:00
+    model.playpos_ns = 45 * min;
+    assert_eq!(frame(&model, Busy::None, None), TransportMark::None);
+    // a LIVE scrub back to 43:28: the target moves, nothing is committed, the direction reads
+    model.scrub_ns = 43 * min + 28 * S;
+    assert_eq!(frame(&model, Busy::None, None), TransportMark::Rewind);
+    // OK commits it: the scrub clears, the target freezes, the pipeline is waited on
+    model.scrub_ns = -1;
+    model.seek_display_ns = 43 * min + 28 * S;
+    model.loading = true;
+    // the reload has published no playhead yet: the model reads 0
+    model.playpos_ns = 0;
+    assert_eq!(frame(&model, Busy::Transport, Some(16)), TransportMark::Working, "the playhead is not known");
+    // a keyframe landing before the target
+    model.playpos_ns = 43 * min + 20 * S;
+    assert_eq!(frame(&model, Busy::Transport, Some(32)), TransportMark::Working, "the playhead is below the target");
+    // and one landing past it
+    model.playpos_ns = 43 * min + 40 * S;
+    assert_eq!(frame(&model, Busy::Transport, Some(40)), TransportMark::Working, "the playhead is above the target");
+    // landed: the FIRST frame after it is the ordinary state mark, never the spinner or a leftover direction
+    model.loading = false;
+    model.playpos_ns = 43 * min + 28 * S;
+    assert_eq!(frame(&model, Busy::None, Some(48)), TransportMark::Play, "just resumed: the play mark");
+    assert_eq!(frame(&model, Busy::None, Some(PLAY_MARK_MS)), TransportMark::None, "playing steadily: nothing");
+    model.paused = true;
+    assert_eq!(frame(&model, Busy::None, Some(48)), TransportMark::Pause, "paused: the pause mark, as before");
+    model.paused = false;
+    // a FORWARD committed seek reads the same sign
+    model.scrub_ns = -1;
+    model.seek_display_ns = 50 * min;
+    model.loading = true;
+    model.playpos_ns = 43 * min + 28 * S;
+    assert_eq!(frame(&model, Busy::Transport, None), TransportMark::Working);
+    model.loading = false;
+    model.playpos_ns = 50 * min;
+    assert_eq!(frame(&model, Busy::None, Some(48)), TransportMark::Play, "landed forward: the play mark, not `>>`");
+    // a re-buffer with no target of ours reads work as well
+    model.seek_display_ns = -1;
+    assert_eq!(frame(&model, Busy::Transport, None), TransportMark::Working);
+}
+
+/// A scrub that turns round is read as turning round while it is LIVE: back from the playhead, then past
+/// it forward, each by the positions, and the moment it is committed it is the loading sign.
+#[test]
+fn a_live_scrub_that_turns_round_follows_the_target_then_commits_to_the_spinner() {
+    let min = 60 * S;
+    let mut model = HudModel::default();
+    model.duration_ns = 60 * min;
+    model.playpos_ns = 45 * min;
+    let frame = |model: &HudModel, busy: Busy| Playbar::live(model, busy, GROUP_SCRUB, None, 0).mark;
+    model.scrub_ns = 43 * min;
+    assert_eq!(frame(&model, Busy::None), TransportMark::Rewind);
+    model.scrub_ns = 47 * min;
+    assert_eq!(frame(&model, Busy::None), TransportMark::FastForward, "back, then forward: forward");
+    model.scrub_ns = -1;
+    model.seek_display_ns = 47 * min;
+    model.loading = true;
+    assert_eq!(frame(&model, Busy::Transport), TransportMark::Working);
 }
 
 /// **A cue is never cut at a line count**: every wrapped line of every segment survives the
@@ -1208,7 +1374,7 @@ fn caption_lines_stay_inside_the_wrap_width() {
     assert!(lines.iter().all(|l| measure(l) <= 80.0 || !l.contains(' ')), "{lines:?}");
 }
 
-/// `text_style::today_baseline`/`today_layout` are a port of `caption_geometry`/`caption_layout`
+/// `text_style::today_baseline`/`today_layout` are a port of `caption_geometry_for`/`caption_layout`
 /// with hard-coded constants (the synthesized ASS header is built from them); this pins that the
 /// port and the code it replaces cannot drift: 3 positions x 5 sizes x HUD up/down, 1-3 lines.
 #[test]
@@ -1329,12 +1495,12 @@ fn the_layouts_band_is_classics_in_every_slot() {
     let compiled = super::loaded::classic_for_test();
     let slots = [
         ControlSlot::Discs(Controls::NONE),
-        ControlSlot::Discs(Controls { previous: true, next: true, restart: true }),
+        ControlSlot::Discs(Controls { previous: true, next: true }),
         slot_for(Some(marker(MarkerKind::Intro, false)), false, NextEpisodeMode::Countdown),
         slot_for(Some(marker(MarkerKind::Credits, true)), true, NextEpisodeMode::Countdown),
     ];
     for slot in slots {
-        assert_eq!(geometry(&compiled, slot, true, false).band(), HudBand::CLASSIC);
+        assert_eq!(geometry(&compiled, 0, slot, true, false).band(), HudBand::CLASSIC);
     }
     assert_eq!(
         HudBand::CLASSIC,
@@ -1403,8 +1569,8 @@ mod playback_navigation_tests {
     #[test]
     fn episode_pair_uses_custom_gap_without_moving_existing_discs() {
         let compiled = super::super::loaded::classic_for_test();
-        let pair = Controls::for_item(true, false, true, false);
-        let rects = |c: Controls| geometry(&compiled, ControlSlot::Discs(c), false, false).items;
+        let pair = Controls::for_item(true, false, true);
+        let rects = |c: Controls| geometry(&compiled, 0, ControlSlot::Discs(c), false, false).items;
         let (pair_rects, none_rects) = (rects(pair), rects(Controls::NONE));
         for i in BTN_SUBTITLES..=BTN_MORE {
             assert_eq!(pair_rects[i as usize], none_rects[i as usize]);
@@ -1420,19 +1586,32 @@ mod playback_navigation_tests {
         assert_eq!(pair.primary(), BTN_NEXT);
         assert_eq!(pair.action(BTN_PREVIOUS), None);
         assert_eq!(pair.icon(BTN_PREVIOUS), Icon::Previous);
-        let restarting = Controls::for_item(true, false, true, true);
-        assert_eq!(restarting.icon(BTN_PREVIOUS), Icon::Restart);
-        assert_eq!(restarting.action(BTN_PREVIOUS), Some(Action::Previous));
+    }
+
+    /// **Previous is the previous episode and nothing else.** Whatever the playhead, the disc is
+    /// enabled exactly when the queue has an episode before the playing one, and it always wears
+    /// the Previous glyph: there is no restart state to wear a different one.
+    #[test]
+    fn previous_is_enabled_by_a_predecessor_alone_and_always_wears_the_previous_glyph() {
+        let middle = Controls::for_item(true, true, true);
+        assert_eq!(middle.action(BTN_PREVIOUS), Some(Action::Previous));
+        assert_eq!(middle.icon(BTN_PREVIOUS), Icon::Previous);
+        let last = Controls::for_item(true, true, false);
+        assert_eq!(last.action(BTN_PREVIOUS), Some(Action::Previous));
+        assert_eq!(last.icon(BTN_PREVIOUS), Icon::Previous);
+        let first = Controls::for_item(true, false, true);
+        assert_eq!(first.action(BTN_PREVIOUS), None, "the first episode of the queue has no Previous");
+        assert!(!first.enabled(BTN_PREVIOUS));
     }
 
     #[test]
     fn episode_pair_is_absent_for_movies_extras_and_single_items() {
-        for controls in [Controls::for_item(false, true, true, true),
-            Controls::for_item(true, false, false, true)] {
+        for controls in [Controls::for_item(false, true, true),
+            Controls::for_item(true, false, false)] {
             assert_eq!(controls, Controls::NONE);
             assert_eq!(controls.primary(), BTN_SUBTITLES);
         }
-        let last = Controls::for_item(true, true, false, false);
+        let last = Controls::for_item(true, true, false);
         assert_eq!(last.primary(), BTN_PREVIOUS);
         assert_eq!(last.action(BTN_NEXT), None);
     }
@@ -1440,8 +1619,8 @@ mod playback_navigation_tests {
 
 /// **Under `builtin:classic`, the row resolved through the compile is the row resolved through `Controls`.**
 /// The page now asks the package's control at an index what a press performs and whether it has a stop;
-/// for classic's five discs that must be exactly classic's table, for every valuation of the pair and of
-/// Previous's restart target, and the cursor parks where `Controls::primary` parks it.
+/// for classic's five discs that must be exactly classic's table, for every valuation of the pair, and the
+/// cursor parks where `Controls::primary` parks it.
 #[test]
 fn classic_resolved_through_the_compile_is_classics_table() {
     use super::command::HudCommand;
@@ -1453,16 +1632,14 @@ fn classic_resolved_through_the_compile_is_classics_table() {
     for episode in [false, true] {
         for previous in [false, true] {
             for next in [false, true] {
-                for restart in [false, true] {
-                    let controls = Controls::for_item(episode, previous, next, restart);
-                    let slot = ControlSlot::Discs(controls);
-                    for i in -1..=BTN_N + 2 {
-                        let want: Option<HudCommand> = controls.command(i);
-                        assert_eq!(row_command(compiled, slot, &model, i), want, "{controls:?} item {i}");
-                        assert_eq!(row_enabled(compiled, slot, &model, i), controls.enabled(i), "{controls:?} item {i}");
-                    }
-                    assert_eq!(row_primary(compiled, slot, &model), controls.primary(), "{controls:?}");
+                let controls = Controls::for_item(episode, previous, next);
+                let slot = ControlSlot::Discs(controls);
+                for i in -1..=BTN_N + 2 {
+                    let want: Option<HudCommand> = controls.command(i);
+                    assert_eq!(row_command(compiled, 0, slot, &model, i), want, "{controls:?} item {i}");
+                    assert_eq!(row_enabled(compiled, 0, slot, &model, i), controls.enabled(i), "{controls:?} item {i}");
                 }
+                assert_eq!(row_primary(compiled, 0, slot, &model), controls.primary(), "{controls:?}");
             }
         }
     }
@@ -1475,7 +1652,7 @@ mod playbar_options {
     use crate::hud_format::compile::{ClockMode, KnobMode, MarkMode};
 
     fn bar(knob: Knob, mark: TransportMark) -> Playbar {
-        Playbar { pos_ns: 600_000_000_000, dur_ns: 1_200_000_000_000, knob, mark, now: 0, clock_grow: 0.0 }
+        Playbar { pos_ns: 600_000_000_000, dur_ns: 1_200_000_000_000, knob, mark, now: 0, end_time: None, clock_grow: 0.0 }
     }
     fn census(b: Playbar, look: PlaybarLook) -> Vec<(u64, Rect)> {
         plx_ui::draw_census::capture(|| draw_playbar_look(Painter::recording(), b, look, &FM))
@@ -1493,6 +1670,55 @@ mod playbar_options {
             let classic = plx_ui::draw_census::capture(|| draw_playbar(Painter::recording(), b, &FM));
             assert_eq!(classic, census(b, look), "{knob:?}");
         }
+    }
+
+    fn with_end_time_width(look: PlaybarLook, width: f32) -> PlaybarLook {
+        let clock_rects = crate::hud_format::clocks::rects(look.track, look.clock_size, look.clocks, Some(width), &FM);
+        PlaybarLook { end_time_lane: clock_rects.end_time, ..look }
+    }
+
+    #[test]
+    fn the_remaining_clock_can_include_a_local_end_time() {
+        let _locale = plx_platform::i18n::language_on_this_thread_for_test(plx_platform::i18n::Preference::En);
+        let mut b = bar(Knob::Tick, TransportMark::None);
+        let plain = runs(b, PlaybarLook::default());
+        assert!(plain.iter().any(|r| r.text == "-10:00"));
+        b.end_time = Some([22, 35]);
+        let look = with_end_time_width(PlaybarLook::default(), 320.0);
+        let with_end = runs(b, look);
+        let time = plx_platform::i18n::current().time_of_day([22, 35]).unwrap();
+        let combined = with_end.iter().filter(|r| r.align == 0).collect::<Vec<_>>();
+        assert_eq!(combined.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(), ["-10:00", "\u{b7}", time.as_str()]);
+        assert_eq!(combined[1].ink, theme::TEXT_SEPARATOR);
+        assert!(combined[0].at.x >= look.end_time_lane.unwrap().rect.x);
+    }
+
+    #[test]
+    fn the_remaining_duration_survives_when_the_end_time_cannot_fit() {
+        let mut b = bar(Knob::Tick, TransportMark::None);
+        b.end_time = Some([22, 35]);
+        let default = PlaybarLook::default();
+        for look in [
+            default,
+            with_end_time_width(PlaybarLook { track: Rect::new(default.track.x, default.track.y, 360.0, default.track.h), ..default }, 320.0),
+            with_end_time_width(default, 80.0),
+        ] {
+            let drawn = runs(b, look);
+            assert!(drawn.iter().any(|r| r.text == "-10:00"), "{drawn:?}");
+            assert!(!drawn.iter().any(|r| r.text == "\u{b7}"), "{drawn:?}");
+        }
+    }
+
+    #[test]
+    fn remaining_end_time_hides_with_the_remaining_clock_when_the_labels_would_overlap() {
+        let mut b = bar(Knob::Tick, TransportMark::None);
+        b.pos_ns = b.dur_ns - 1_000_000_000;
+        b.end_time = Some([22, 35]);
+        let drawn = runs(b, with_end_time_width(PlaybarLook::default(), 320.0));
+        assert!(
+            !drawn.iter().any(|r| r.text == "\u{b7}"),
+            "the end-time suffix must not survive when the remaining label is suppressed: {drawn:?}",
+        );
     }
 
     #[test]
@@ -1539,5 +1765,471 @@ mod playbar_options {
         }
         let working = bar(Knob::Tick, TransportMark::Working);
         assert_eq!(census(working, busy_only), census(working, PlaybarLook::default()), "the spinner stays");
+    }
+}
+
+// --- PR8 stage 2a: what the screen reads to open, travel and close a section ---
+
+fn compiled_classic() -> std::sync::Arc<crate::hud_format::compile::Compiled> {
+    super::loaded::load_classic("0.0.0-test", plx_platform::i18n::english(), &plx_base::fontcov::advances::ShippedMeasure).compiled
+}
+
+fn compiled_reference() -> std::sync::Arc<crate::hud_format::compile::Compiled> {
+    let text = include_str!("../hud_format/fixtures/reference/hud.json");
+    super::loaded::load(&crate::hud_format::fixtures::with_hud_resources("reference", &text), "0.0.0-test", plx_platform::i18n::english(), &plx_base::fontcov::advances::ShippedMeasure)
+        .expect("the reference loads")
+        .compiled
+}
+
+#[test]
+fn an_open_section_is_looked_up_over_the_discs_whatever_the_slot_is() {
+    use crate::hud_format::compile::OPEN_CHAPTERS;
+    let compiled = compiled_classic();
+    let skip = slot_for(Some(marker(MarkerKind::Intro, false)), false, NextEpisodeMode::Countdown);
+    assert!(matches!(skip, ControlSlot::Skip(_)), "the fixture is a Skip occupant");
+    let (compact, _) = frame_state(&compiled, 0, skip, true, false).expect("classic has the Skip state");
+    let (open, _) = frame_state(&compiled, OPEN_CHAPTERS, skip, true, false).expect("an open section has a state under a Skip slot");
+    assert_ne!(compact.key, open.key, "the open state is not the Skip one");
+    assert_eq!(open.key.open, OPEN_CHAPTERS);
+    assert_eq!(open.key.slot, crate::hud_format::reach::Slot::Discs, "D7: the stand-in waits behind the section");
+}
+
+#[test]
+fn the_opener_of_a_section_is_its_tab_in_classic_and_its_disc_in_the_reference() {
+    use super::command::Section;
+    let classic = compiled_classic();
+    let (state, _) = frame_state(&classic, 0, ControlSlot::Discs(Controls::NONE), true, false).unwrap();
+    assert_eq!(opener_elem(state, Section::Info), Some(ELEM_TAB_BASE));
+    assert_eq!(opener_elem(state, Section::Chapters), Some(ELEM_TAB_BASE + 1));
+    // the open state keeps the tab that opened it (classic's tabs are always there)
+    let (open, _) = frame_state(&classic, crate::hud_format::compile::OPEN_CHAPTERS, ControlSlot::Discs(Controls::NONE), true, false).unwrap();
+    assert_eq!(opener_elem(open, Section::Chapters), Some(ELEM_TAB_BASE + 1));
+
+    let reference = compiled_reference();
+    let (state, _) = frame_state(&reference, 0, ControlSlot::Discs(Controls::NONE), true, false).unwrap();
+    let chapters = opener_elem(state, Section::Chapters).expect("the reference opens Chapters with a disc in its row");
+    assert!(chapters >= super::state::ELEM_CONTROL_BASE, "a row disc, not a tab: {chapters:#x}");
+    assert_ne!(chapters, opener_elem(state, Section::Info).unwrap());
+    assert_eq!(row_command(&reference, 0, ControlSlot::Discs(Controls::NONE), &HudModel { chapters: true, ..HudModel::default() }, (chapters - super::state::ELEM_CONTROL_BASE) as i32),
+        Some(super::command::HudCommand::ToggleSection(Section::Chapters)));
+}
+
+#[test]
+fn an_open_info_section_has_two_buttons_that_run_their_commands() {
+    use super::command::Section;
+    let compiled = compiled_classic();
+    let (state, _) = frame_state(&compiled, crate::hud_format::compile::OPEN_INFO, ControlSlot::Discs(Controls::NONE), true, false).unwrap();
+    assert_eq!(section_buttons(state).count(), 2);
+    assert_eq!(section_command(state, 0), Some(super::command::HudCommand::FromBeginning));
+    assert_eq!(section_command(state, 1), Some(super::command::HudCommand::GoToDetail));
+    assert_eq!(section_command(state, 2), None);
+    assert_eq!(Section::of_tab(Section::Info.tab()), Some(Section::Info));
+    assert_eq!(Section::of_tab(Section::Chapters.tab()), Some(Section::Chapters));
+    assert_eq!(Section::of_tab(2), None);
+}
+
+fn chapter(start_ms: i64) -> plx_data::metadata::Chapter {
+    plx_data::metadata::Chapter { index: 0, start_ms, title: String::new(), thumb: String::new() }
+}
+
+#[test]
+fn chapters_seat_on_the_chapter_that_holds_the_position_the_bar_shows() {
+    let chapters = [chapter(0), chapter(60_000), chapter(120_000)];
+    let at = |model: HudModel| super::strip::chapter_at_shown(&chapters, &model);
+    let base = HudModel { scrub_ns: -1, seek_display_ns: -1, playpos_ns: 90_000 * 1_000_000, ..HudModel::default() };
+    assert_eq!(at(base), 1, "the playhead");
+    assert_eq!(at(HudModel { scrub_ns: 130_000 * 1_000_000, ..base }), 2, "a scrub preview outranks the playhead");
+    assert_eq!(at(HudModel { loading: true, seek_display_ns: 10_000 * 1_000_000, ..base }), 0, "a loading seek shows its target");
+    assert_eq!(at(HudModel { playpos_ns: -5, ..base }), 0, "before the first chapter: the first");
+}
+
+/// **The captions rise clear of an open section** (`docs/hud-plugins.md`, "Captions: the band a HUD occupies"):
+/// the limit is `min(P, S - 12)`, kept as a rise per Position, moved on the sections' own spring, and only
+/// ever raised while a section stays open.
+mod caption_rise_pins {
+    use super::*;
+    use crate::hud_format::compile::{Compiled, OPEN_CHAPTERS, OPEN_INFO};
+    use plx_machine::machine::{PresentHandle, Tick};
+    use plx_machine::present::Present;
+    use plx_plex::plex::session::{SubtitlePosition as Pos, SubtitleSize};
+    use std::sync::Arc;
+    use super::command::Section;
+
+    const LOW: usize = 0;
+
+    fn top_of(c: &Compiled, open: u8) -> Option<f32> {
+        geometry(c, open, ControlSlot::Discs(Controls::NONE), true, false).open_top()
+    }
+
+    /// The screen's own sequence, over the real motion: a key calls `follow` (and `dismissed_on` for a close), and
+    /// each frame's tick aims the captions at the block the open set lays out and steps the appear springs.
+    struct Rig {
+        c: Arc<Compiled>,
+        m: HudMotion,
+        bits: u8,
+        ms: u32,
+        present: Present,
+    }
+
+    impl Rig {
+        fn new(c: Arc<Compiled>) -> Self {
+            Self { c, m: HudMotion::new(), bits: 0, ms: 1_000, present: Present::new() }
+        }
+        fn open(&mut self, bits: u8) {
+            self.m.follow(bits);
+            self.bits = bits;
+        }
+        fn close(&mut self, bits: u8, section: Section) {
+            self.m.follow(bits);
+            self.m.dismissed_on(section, self.ms);
+            self.bits = bits;
+        }
+        fn frame(&mut self) {
+            self.m.follow_captions(self.bits, self.c.band(), top_of(&self.c, self.bits));
+            let mut ph = PresentHandle::of(&mut self.present);
+            self.m.step_appear(Tick { ms: self.ms, dt_us: 16_667 }, &mut ph);
+            self.ms += 16;
+        }
+        fn settle(&mut self) {
+            for _ in 0..300 {
+                self.frame();
+            }
+        }
+        fn frames_n(&mut self, n: usize) {
+            for _ in 0..n {
+                self.frame();
+            }
+        }
+        fn band(&self) -> HudBand {
+            self.c.band().with_rise(self.m.caption_rise())
+        }
+        /// The bottom limit the bespoke caption reader places a block at, for `p`.
+        fn limit(&self, p: Pos) -> f32 {
+            caption_geometry_for(SubtitleSize::Medium, p, true, self.band()).1
+        }
+        fn limits(&self) -> [f32; 3] {
+            [Pos::Low, Pos::Middle, Pos::High].map(|p| self.limit(p))
+        }
+    }
+
+    fn classic() -> Rig {
+        Rig::new(super::loaded::classic_for_test())
+    }
+
+    fn reference() -> Rig {
+        Rig::new(super::loaded::reference_for_test())
+    }
+
+    fn same(got: [f32; 3], want: [f32; 3], what: &str) {
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.01), "{what}: {got:?} vs {want:?}");
+    }
+
+    /// The HUD reports the open block's height from its compiled layout, not from a constant in the caption code.
+    #[test]
+    fn the_hud_reports_the_open_blocks_height_from_the_compile() {
+        let classic = super::loaded::classic_for_test();
+        let g = |open| geometry(&classic, open, ControlSlot::Discs(Controls::NONE), true, false);
+        assert_eq!((g(0).open_height, g(0).open_top()), (0.0, None), "a compact state has no block");
+        assert_eq!((g(OPEN_INFO).open_height, g(OPEN_INFO).open_top()), (412.0, Some(668.0)));
+        assert_eq!((g(OPEN_CHAPTERS).open_height, g(OPEN_CHAPTERS).open_top()), (396.0, Some(684.0)));
+        // the reference's block includes the transport its section lifted: the compile's own tops
+        let reference = super::loaded::reference_for_test();
+        let tops = [OPEN_CHAPTERS, OPEN_INFO, OPEN_CHAPTERS | OPEN_INFO].map(|open| top_of(&reference, open).unwrap());
+        same(tops, [542.8, 572.2, 377.8], "the reference's block tops");
+        assert_eq!(top_of(&reference, 0), None);
+    }
+
+    /// The table, classic's rows, exact at the settled limit through the real reader, for each Position.
+    #[test]
+    fn classic_rows_of_the_table_settle_exactly() {
+        let mut rig = classic();
+        same(rig.limits(), [780.0, 620.0, 460.0], "HUD up, nothing open");
+        rig.open(OPEN_INFO);
+        rig.settle();
+        same(rig.limits(), [656.0, 620.0, 460.0], "built-in Info (668)");
+        rig.close(0, Section::Info);
+        rig.settle();
+        same(rig.limits(), [780.0, 620.0, 460.0], "the last close returns to P");
+        rig.open(OPEN_CHAPTERS);
+        rig.settle();
+        same(rig.limits(), [672.0, 620.0, 460.0], "built-in Chapters (684)");
+    }
+
+    /// The image reader (Low's ceiling, no Position) and the bespoke reader land on the same limit, and the HUD
+    /// down ignores the rise.
+    #[test]
+    fn the_image_reader_stands_on_the_same_limit() {
+        let mut rig = classic();
+        rig.open(OPEN_INFO);
+        rig.settle();
+        let dialogue = Rect::new(300.0, 900.0, 1320.0, 135.0);
+        let lift = hud_lift([dialogue].into_iter(), true, rig.band());
+        assert!(close(1035.0 - lift, 656.0), "the lifted bottom stands on Info's limit: {lift}");
+        assert_eq!(hud_lift([dialogue].into_iter(), false, rig.band()), 0.0, "the HUD down moves nothing");
+        assert_eq!(
+            caption_geometry_for(SubtitleSize::Medium, Pos::Low, false, rig.band()),
+            caption_geometry_for(SubtitleSize::Medium, Pos::Low, false, HudBand::CLASSIC)
+        );
+    }
+
+    /// The reference's rows from its compiled heights, with both sections at Low and High.
+    #[test]
+    fn the_references_rows_come_from_its_compiled_block() {
+        let mut rig = reference();
+        let band = rig.c.band();
+        let p = [Pos::Low, Pos::Middle, Pos::High].map(|p| band.rest_limit(p));
+        same(rig.limits(), p, "HUD up, nothing open");
+        for (open, top) in [(OPEN_CHAPTERS, 542.8), (OPEN_INFO, 572.2), (OPEN_CHAPTERS | OPEN_INFO, 377.8)] {
+            let mut rig = reference();
+            rig.open(open);
+            rig.settle();
+            same(rig.limits(), p.map(|p| p.min(top - 12.0)), &format!("reference open {open}"));
+        }
+        // with both open at Low and High: Low stands on the block, High (already above) is the lower of the two
+        rig.open(OPEN_CHAPTERS | OPEN_INFO);
+        rig.settle();
+        let [low, _, high] = rig.limits();
+        assert!(close(low, 377.8 - 12.0) && close(high, 377.8 - 12.0), "{low} {high}: both sit on the block, {p:?}");
+    }
+
+    /// Rise only: Info -> Chapters holds, Chapters -> Info rises 16, two open then one closed holds, the last close
+    /// returns to P.
+    #[test]
+    fn while_a_section_stays_open_the_limit_only_rises() {
+        let mut rig = classic();
+        rig.open(OPEN_INFO);
+        rig.settle();
+        rig.open(OPEN_CHAPTERS);
+        rig.settle();
+        same(rig.limits(), [656.0, 620.0, 460.0], "Info -> Chapters holds");
+
+        let mut rig = classic();
+        rig.open(OPEN_CHAPTERS);
+        rig.settle();
+        same(rig.limits(), [672.0, 620.0, 460.0], "Chapters");
+        rig.open(OPEN_INFO);
+        rig.settle();
+        same(rig.limits(), [656.0, 620.0, 460.0], "Chapters -> Info rises 16 px");
+
+        let mut rig = reference();
+        let p = [Pos::Low, Pos::Middle, Pos::High].map(|p| rig.c.band().rest_limit(p));
+        rig.open(OPEN_INFO);
+        rig.settle();
+        let info = rig.limits();
+        rig.open(OPEN_INFO | OPEN_CHAPTERS);
+        rig.settle();
+        let both = rig.limits();
+        assert!(both[LOW] < info[LOW], "a second section lifts it: {info:?} -> {both:?}");
+        rig.close(OPEN_INFO, Section::Chapters);
+        rig.settle();
+        same(rig.limits(), both, "closing one of two holds it");
+        rig.close(0, Section::Info);
+        rig.settle();
+        same(rig.limits(), p, "the last close returns to P");
+        assert_eq!(rig.m.caption_rise(), [0.0; 3], "and exactly at rest");
+    }
+
+    /// Opening with a taller section first, then a shorter one: the shorter does not lower it.
+    #[test]
+    fn a_shorter_section_does_not_lower_a_held_limit() {
+        let mut rig = reference();
+        rig.open(OPEN_CHAPTERS | OPEN_INFO);
+        rig.settle();
+        let tall = rig.m.caption_rise_target();
+        rig.open(OPEN_CHAPTERS);
+        rig.frame();
+        assert_eq!(rig.m.caption_rise_target(), tall);
+    }
+
+    /// The compact HUD keeps its limit with no section, whatever frames pass.
+    #[test]
+    fn with_no_section_the_limit_never_moves() {
+        let mut rig = classic();
+        for _ in 0..120 {
+            rig.frame();
+            assert_eq!(rig.m.caption_rise(), [0.0; 3]);
+            assert_eq!(rig.limits(), [780.0, 620.0, 460.0]);
+        }
+    }
+
+    /// Where the caption's top would cross the safe area the limit stops at 54 + the caption height: the caption
+    /// overlaps the section at its own size.
+    #[test]
+    fn a_caption_that_would_cross_the_safe_area_stops_at_it_and_keeps_its_size() {
+        let size = SubtitleSize::Huge;
+        let scale = size_scale(size);
+        let block_h = CAPTION_ANCHOR_LINES as f32 * CAPTION_LINE_PITCH * scale;
+        // a section 880 px tall: its limit would leave the block 700 px above the top of the screen
+        let band = HudBand::CLASSIC.with_rise(HudBand::CLASSIC.rise_to_clear(200.0));
+        let (_, baseline, floor) = caption_geometry_for_block(size, Pos::Low, true, band, block_h);
+        assert!(close(baseline, SAFE.y + block_h), "the block stops under the safe top: {baseline}");
+        let lay = caption_layout(CAPTION_ANCHOR_LINES, scale, baseline, floor);
+        assert!(close(lay.top, SAFE.y), "top {}", lay.top);
+        assert!(baseline > 200.0, "it overlaps the section instead (captions draw above it)");
+        let rest = caption_layout(CAPTION_ANCHOR_LINES, scale, caption_geometry_for(size, Pos::Low, true, HudBand::CLASSIC).1, floor);
+        assert_eq!((lay.face, lay.pitch), (rest.face, rest.pitch), "size never gives way");
+        // a block that fits is not clamped
+        let (_, free, _) = caption_geometry_for_block(SubtitleSize::Medium, Pos::Low, true, HudBand::CLASSIC.with_rise(HudBand::CLASSIC.rise_to_clear(668.0)), 144.0);
+        assert!(close(free, 656.0), "{free}");
+    }
+
+    /// One delta for every part below the limit; a part above it stays, and nothing is rescaled.
+    #[test]
+    fn every_part_below_the_limit_moves_by_one_delta_and_the_rest_stay() {
+        let mut rig = classic();
+        rig.open(OPEN_INFO);
+        rig.settle();
+        let band = rig.band();
+        let (l1, l2) = (Rect::new(300.0, 900.0, 1320.0, 60.0), Rect::new(300.0, 960.0, 1320.0, 75.0));
+        let above = Rect::new(300.0, 590.0, 1320.0, 60.0); // bottom 650: above Info's limit 656
+        let sign = Rect::new(300.0, 100.0, 600.0, 50.0);
+        let set = [l1, l2, above, sign];
+        let moves: Vec<bool> = set.iter().map(|r| overhangs(*r, band)).collect();
+        assert_eq!(moves, [true, true, false, false]);
+        let lift = hud_lift(set.iter().copied(), true, band);
+        assert!(close(lift, 1035.0 - 656.0), "{lift}");
+        // the pair keeps its gap; the rest do not move
+        let moved = |r: Rect| if overhangs(r, band) { Rect::new(r.x, r.y - lift, r.w, r.h) } else { r };
+        assert!(close(moved(l2).y - moved(l1).y, l2.y - l1.y));
+        assert_eq!((moved(above), moved(sign)), (above, sign));
+        assert!(set.iter().all(|r| (moved(*r).w, moved(*r).h) == (r.w, r.h)), "nothing is rescaled");
+    }
+
+    /// A cue changing mid-travel is laid out at the limit's current y.
+    #[test]
+    fn a_cue_that_changes_mid_travel_stands_on_the_current_limit() {
+        let mut rig = classic();
+        rig.open(OPEN_INFO);
+        for _ in 0..6 {
+            rig.frame();
+        }
+        let rise = rig.m.caption_rise()[LOW];
+        assert!(rise > 0.0 && rise < 124.0, "mid-travel: {rise}");
+        let now = rig.limit(Pos::Low);
+        assert!(close(now, 780.0 - rise));
+        for lines in 1..=CAPTION_ANCHOR_LINES {
+            let (scale, baseline, floor) = caption_geometry_for_block(SubtitleSize::Medium, Pos::Low, true, rig.band(), anchored_height(lines, 1.0));
+            let lay = caption_layout(lines, scale, baseline, floor);
+            assert!(close(lay.top + lines as f32 * lay.pitch, now), "{lines} lines end at the limit's current y");
+        }
+    }
+
+    /// The spring stops asking for frames when `plx_machine::motion::moving` says it has stopped (about 0.125 px at
+    /// a 124 px rise), so it must land exactly on its target there: a limit left 0.1 px short would draw captions
+    /// off today's 780 with the section gone. The test reads the shared rest test, so loosening it cannot slip past.
+    #[test]
+    fn the_rise_lands_exactly_where_the_spring_stops_asking_for_frames() {
+        for open in [true, false] {
+            let mut rig = classic();
+            rig.open(OPEN_INFO);
+            rig.settle();
+            if !open {
+                rig.close(0, Section::Info);
+            }
+            for i in 0..300 {
+                rig.frame();
+                let (rise, target) = (rig.m.caption_rise()[LOW], rig.m.caption_rise_target()[LOW]);
+                assert!(
+                    rise == target || plx_machine::motion::moving(rise, target, 0.0, 0.016_667),
+                    "open={open} frame {i}: {rise} is {} px short of {target} and nothing asks for another frame",
+                    (rise - target).abs()
+                );
+            }
+        }
+    }
+
+    /// **A section held at appear 0 for several frames holds the limit for as many.** The appear spring stays
+    /// held while the frame's text is still being rasterised (`surface_text_pending`, bounded at 100 ms), and
+    /// the snapshot fence does the same through `snapshot_pending`; the limit must wait with it and start on the
+    /// frame the section does. The text latch is the one a host test can drive.
+    #[test]
+    fn a_section_held_for_several_frames_holds_the_limit_with_it() {
+        plx_gfx::text::latch_surface_text_pending(true);
+        let mut rig = classic();
+        rig.open(OPEN_INFO);
+        let (mut held, mut started) = (0, None);
+        for i in 0..40 {
+            rig.frame();
+            let (appear, rise) = (rig.m.section_appear(Section::Info), rig.m.caption_rise()[LOW]);
+            assert_eq!(appear > 0.0, rise > 0.0, "frame {i}: appear {appear}, rise {rise}");
+            if appear == 0.0 { held += 1 } else if started.is_none() { started = Some(i) }
+        }
+        plx_gfx::text::latch_surface_text_pending(false);
+        assert!(held >= 3, "the hold lasted {held} frames: the pin needs a multi-frame hold");
+        assert!(started.is_some(), "and the section started once the bound was up");
+    }
+
+    /// **The page rides the section's hold and adds none of its own**: it starts on the frame the section and the
+    /// limit do, through a multi-frame hold, and the captions' pause (`HudMotion::step_appear`'s `waits`) is still the
+    /// sections' alone. Opening a section while another fades out turns the page round, which holds nothing, and the
+    /// limit starts with the section that is held.
+    #[test]
+    fn the_page_starts_on_the_frame_the_section_and_the_limit_do() {
+        plx_gfx::text::latch_surface_text_pending(true);
+        let mut rig = classic();
+        rig.open(OPEN_INFO);
+        let mut starts = (None, None, None);
+        for i in 0..40 {
+            rig.frame();
+            let (appear, rise, page) = (rig.m.section_appear(Section::Info), rig.m.caption_rise()[LOW], rig.m.page_appear());
+            for (at, moved) in [(&mut starts.0, appear > 0.0), (&mut starts.1, rise > 0.0), (&mut starts.2, page > 0.0)] {
+                if moved && at.is_none() {
+                    *at = Some(i);
+                }
+            }
+        }
+        plx_gfx::text::latch_surface_text_pending(false);
+        assert!(starts.0.is_some_and(|i| i >= 3), "the hold lasted several frames: {starts:?}");
+        assert_eq!((starts.0, starts.1), (starts.2, starts.2), "the section, the limit and the page start together: {starts:?}");
+
+        // a section opened while another is fading: the page is turned round, no hold, the limit starts with the held section
+        let mut rig = classic();
+        rig.open(OPEN_CHAPTERS);
+        rig.settle();
+        rig.close(0, Section::Chapters);
+        rig.frames_n(4);
+        let page = rig.m.page_appear();
+        rig.open(OPEN_INFO);
+        rig.frame();
+        assert_ne!(rig.m.page_appear(), page, "the page is not held: it moved on the first frame");
+        assert_eq!(rig.m.section_appear(Section::Info), 0.0, "…while the fresh section is held");
+    }
+
+    /// The limit's first moving frame is the section's first appear frame, on open and on close, and it passes
+    /// neither end (critically damped).
+    #[test]
+    fn the_limit_starts_with_the_section_and_never_overshoots() {
+        for section in [Section::Info, Section::Chapters] {
+            let bit = section.open_bit();
+            let mut rig = classic();
+            rig.open(bit);
+            let target = rig.c.band().rise_to_clear(top_of(&rig.c, bit).unwrap())[LOW];
+            let (mut first_appear, mut first_rise) = (None, None);
+            let mut last = 0.0;
+            for i in 0..300 {
+                rig.frame();
+                let (appear, rise) = (rig.m.section_appear(section), rig.m.caption_rise()[LOW]);
+                if appear > 0.0 && first_appear.is_none() { first_appear = Some(i) }
+                if rise > 0.0 && first_rise.is_none() { first_rise = Some(i) }
+                assert!(rise >= last && rise <= target + 1e-3, "{section:?} frame {i}: {rise} after {last}, target {target}");
+                last = rise;
+            }
+            assert!(first_appear.is_some() && first_appear == first_rise, "{section:?} open: appear {first_appear:?}, limit {first_rise:?}");
+            assert_eq!(last, target, "settles exactly on the block");
+
+            rig.close(0, section);
+            let (mut first_appear, mut first_rise) = (None, None);
+            let mut last = target;
+            for i in 0..300 {
+                rig.frame();
+                let (appear, rise) = (rig.m.section_appear(section), rig.m.caption_rise()[LOW]);
+                if appear < 1.0 && first_appear.is_none() { first_appear = Some(i) }
+                if rise < target && first_rise.is_none() { first_rise = Some(i) }
+                assert!(rise <= last && rise >= 0.0, "{section:?} close frame {i}: {rise} after {last}");
+                last = rise;
+            }
+            assert!(first_appear.is_some() && first_appear == first_rise, "{section:?} close: appear {first_appear:?}, limit {first_rise:?}");
+            assert_eq!(last, 0.0);
+        }
     }
 }

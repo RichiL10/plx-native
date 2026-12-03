@@ -7,17 +7,43 @@ process-global registry and has no `cfg(test)` fork. Its work leaves as a typed 
 the app's runners execute, and the result returns as one addressed event. The reason is that a
 step then has no seam to fake: a test and a replay feed it the events the product feeds it.
 
+## Notify stream integration (written; acceptance pending)
+
+Notify uses one captured `NotifyInput { keys, armed }` and the actual store's
+`begin -> prepare_next -> settle_admission -> finish_turn -> end` cursor. Refill
+keys with `refill_roster_with_stream_policy` before begin. For each connection,
+exit data and drain only Notify jobs through the app runner before settlement;
+finish that connection before preparing the next. Map the completed output once,
+then drain the unchanged Browse/Hubs fill list and Notify in StoreId order.
+
+Initial refusal settles at the emission frame before ordinary mail. Accepted-held
+release failure is an ordinary terminal at the observation frame, never a second
+admission. Production streams always run off-frame, including held real release;
+`Bridge::for_test` selects refusal, and finite scripts supply explicit eligibility.
+No stream callback runs inside data or while borrowing Stores across the runner.
+The coordinator reports post-retirement ledger totals of 5 workers / 81 globals /
+62 forks / 11 fxlanes, down from the S4 pre-Notify 6/89/65/11. The source-only
+stale-key test passed in orun-27; runtime tests, capture comparisons and full gates
+remain pending. These contracts are not runtime or replay acceptance; see
+`.empryo/reviews/verdict-notify-integration.md` for the handoff limits.
+
 ## Which code is a machine
 
 `ci/check-deps.sh` (the `MACHINES` array) scans these for `workers` and `globals`:
 
 - `rust-modules/data/src`, `session/src`, `screens/src`, `ui/src`, `appkit/src`, `machine/src`;
 - `rust-modules/plex/src/plex/session.rs` (the session owner's state);
-- `rust-modules/media/src/player/{lifecycle,recovery,release}.rs` and
-  `media/src/route/{plan,plan_memory}.rs`.
+- `rust-modules/media/src/player/{lifecycle,attempt_metrics,attempt_view,readout,backend_startup,backend_metrics,recovery,release}.rs` and
+  `media/src/route/{backend_policy,plan,plan_memory}.rs`;
+- `rust-modules/playback-contract/src` and the extracted pure
+  `play-uri/src/{uriprobe,uri_protocol,uri_lifecycle,register_ladder,acb_bind,picture_gate}.rs` modules;
+- `rust-modules/platform/src/tv/plane.rs`, the ACB plane's pure `Plane` (its runner `PlaneOwner` is in
+  the same file, so the scan covers it too).
 
 `forks` reads every machine crate whole (`FORK_SCOPE`): all of `data/`, `plex/`, `media/`,
-`session/`, `screens/`, `ui/`, `appkit/` and `machine/`.
+`session/`, `screens/`, `ui/`, `appkit/`, `machine/`, `playback-contract/`, `play-uri/`,
+`play-feed/` and `media-codecs/`. `platform/` is not in it: it holds forks that are not ledgered, so
+`plane.rs` is scanned for workers and globals only.
 
 The scan is by file; the rule is about what a `run`, `pump`, `tick` or `step` body does. These are
 NOT steps, and are where IO belongs: a job's body (`finish_collection_job` in `data/src/collection.rs`,
@@ -47,11 +73,18 @@ it. The ledgers freeze the sites that were found; they are not the definition.
 - Reads the clock: `Instant::now`, `SystemTime::now`, a `today()`.
 - Reads a registry the globals rule matches: `client_for`, `current_server`, `current_snapshot`,
   `session::peek`, `keypin::revision`, `keypin::blocked_for`, `grant::offers`,
-  `transport::paused`, `devcaps::caps`, and the ones `docs/sans-io.md` lists as remaining:
+  `devcaps::caps`, and the ones `docs/sans-io.md` lists as remaining:
   `plex::server_ids()`, `server_roster_gen()`, `server_facts_gen()`, `server_probe_result()`
   (re-exports in `plex/src/plex/mod.rs`), `session::peek_settled()` and `session::current_gen()`
-  (both in `plex/src/plex/session.rs`) and `tape::active()` (`data/src/stores/tape.rs`). A new use of
+  (both in `plex/src/plex/session.rs`), `tape::active()` (`data/src/stores/tape.rs`) and the subtitle
+  registries' `sidecar::takes_colour()` / `sidecar::selected()` / `ass_source::takes_colour()` /
+  `ass_source::selected()` (`media/src/player/`; the Subtitles menu reads their colour-pick fact as a
+  value of the session's readout, which the app delivers once a tick). A new use of
   any of these fails `make check` unless a ledger line names it, and is as wrong as a new `client_for`.
+  (`transport::paused` is not a registry read any more: it takes the session and reads its
+  `PlayerReadout`, a `ps`-addressed readout read, and the rule no longer matches it. `transport::viewer_paused`
+  and `preview::paused` take the session too but still read process-global state behind it, the claim hold's
+  slot and the preview machine's phase, so a machine that calls either is a site.)
 - Reads one the rule does not name. The rule matches a closed list of names, so a registry read it
   does not spell passes CI with no ledger line and is IO all the same. Two are left out on purpose,
   and the principle above still covers them: `i18n::current` (a display read) and the
@@ -101,8 +134,14 @@ pub(crate) fn watchlist_input() -> plx_data::watchlist::WatchlistInput {
 
 The Bridge calls the store's `run_with_input(cmd, &WatchlistInput)` (`WatchlistStore` in
 `data/src/stores/watchlist.rs`), and the step compares with `WatchlistAuth::is_current(&CurrentProfile)`
-(`data/src/watchlist.rs`), a pure function. The Browse pins did the same (#1106:
-`Bridge::browse_session`, then `BrowseStore::run_with_session`). Which client a server holds is an
+(`data/src/watchlist.rs`), a pure function. Browse now takes `BrowseRosterInput` through
+`BrowseStore::run_with_input`, pumps and directory capture: the host refills the same `ClientKeys`
+with all registered slots, current, described/machine/probe facts and generation hints before the pass.
+`Bridge::browse_session` observes the pin receipt before capturing session, settled, visible-generation
+and profile-key facts independently. An empty session does not imply settled. No new Browse job or
+admission kind is introduced; directory-only capture emits no jobs. Legacy fixture migration and
+integrated verification are tracked in `.empryo/reviews/verdict-s4-integration.md`.
+Which client a server holds is an
 input too: the Collection step asks `keys.key(sid)` of the `ClientKeys` it is handed (`maybe_spawn`
 in `data/src/collection.rs`), never `client_for`.
 

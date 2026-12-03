@@ -36,6 +36,7 @@ pub struct LocaleContext {
     language: Language,
     format_locale: String,
     clock: Clock,
+    time: icu_datetime::NoCalendarFormatter<icu_datetime::fieldsets::T>,
     plural: PluralRules,
     decimal: DecimalFormatter,
     date: icu_datetime::FixedCalendarDateTimeFormatter<
@@ -80,6 +81,28 @@ impl LocaleContext {
             })
             .unwrap_or_else(|| language.regional().into());
         let locale = format_locale.parse::<Locale>().expect("validated locale");
+        let clock = match clock {
+            Some("12") => Clock::H12,
+            Some("24") => Clock::H24,
+            _ => Clock::Locale,
+        };
+        use icu_datetime::preferences::HourCycle;
+        let hour_cycle = match clock {
+            Clock::H12 => Some(HourCycle::H12),
+            Clock::H24 => Some(HourCycle::H23),
+            Clock::Locale => None,
+        };
+        let mut time_prefs = icu_datetime::DateTimeFormatterPreferences::from(locale.clone());
+        if hour_cycle.is_some() {
+            time_prefs.hour_cycle = hour_cycle;
+        }
+        let time = icu_datetime::NoCalendarFormatter::try_new(time_prefs, icu_datetime::fieldsets::T::hm())
+            .unwrap_or_else(|_| {
+                let mut fallback = icu_datetime::DateTimeFormatterPreferences::default();
+                fallback.hour_cycle = time_prefs.hour_cycle;
+                icu_datetime::NoCalendarFormatter::try_new(fallback, icu_datetime::fieldsets::T::hm())
+                    .expect("compiled English time data")
+            });
         let decimal = DecimalFormatter::try_new(locale.clone().into(), Default::default())
             .unwrap_or_else(|_| {
                 DecimalFormatter::try_new(Default::default(), Default::default())
@@ -126,11 +149,8 @@ impl LocaleContext {
             preference,
             language,
             format_locale,
-            clock: match clock {
-                Some("12") => Clock::H12,
-                Some("24") => Clock::H24,
-                _ => Clock::Locale,
-            },
+            clock,
+            time,
             plural,
             decimal,
             date,
@@ -161,6 +181,11 @@ impl LocaleContext {
         d.pad_end(-scale);
         self.decimal.format(&d).to_string()
     }
+    /// Format an already-local civil hour and minute using the TV clock and format locale.
+    pub fn time_of_day(&self, [hour, minute]: [i32; 2]) -> Option<String> {
+        let time = icu_datetime::input::Time::try_new(hour.try_into().ok()?, minute.try_into().ok()?, 0, 0).ok()?;
+        Some(self.time.format(&time).to_string())
+    }
     pub fn date(&self, year: i32, month: u8, day: u8) -> Option<String> {
         let d = icu_calendar::Date::try_new_gregorian(year, month, day).ok()?;
         Some(self.date.format(&d).to_string())
@@ -186,7 +211,7 @@ impl LocaleContext {
         let name = self.month_short(month)?;
         Some(match self.language {
             Language::Hu => format!("{year}. {name}"),
-            Language::Pt => format!("{name} de {year}"),
+            Language::Ca | Language::Pt => format!("{name} de {year}"),
             Language::Ru | Language::Be => format!("{name} {year}\u{a0}г."),
             _ => format!("{name} {year}"),
         })
@@ -230,6 +255,7 @@ impl LocaleContext {
 /// nominative "май" ("май 2024 г."), and Russian also writes "март", "июнь" and "июль" in full.
 fn standalone_abbreviated(language: Language) -> &'static [&'static str; 12] {
     match language {
+        Language::Ca => &CA_STANDALONE_MEDIUM,
         Language::Ru => &RU_STANDALONE,
         Language::Be => &BE_STANDALONE,
         other => month_names(other, MonthWidth::Medium).0,
@@ -237,11 +263,13 @@ fn standalone_abbreviated(language: Language) -> &'static [&'static str; 12] {
 }
 
 /// Month data shared by yearless captions and full sort dates. Keep the ICU pattern/number
-/// formatter, but do not link its all-locale Gregorian month-name database for these eleven tables.
+/// formatter, but do not link its all-locale Gregorian month-name database for these twelve tables.
 fn month_names(language: Language, width: MonthWidth) -> (&'static [&'static str; 12], &'static str) {
     match (language, width) {
         (Language::En | Language::Pseudo, MonthWidth::Medium) => (&EN_MEDIUM, " "),
         (Language::En | Language::Pseudo, MonthWidth::Long) => (&EN_LONG, " "),
+        (Language::Ca, MonthWidth::Medium) => (&CA_MEDIUM, " "),
+        (Language::Ca, MonthWidth::Long) => (&CA_LONG, " "),
         (Language::Es, MonthWidth::Medium) => (&ES_MEDIUM, " "),
         (Language::Es, MonthWidth::Long) => (&ES_LONG, " de "),
         (Language::Be, MonthWidth::Medium) => (&BE_MEDIUM, " "),
@@ -422,6 +450,19 @@ const ES_MEDIUM: [&str; 12] =
 const ES_LONG: [&str; 12] = [
     "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre",
     "octubre", "noviembre", "diciembre",
+];
+const CA_MEDIUM: [&str; 12] = [
+    "de gen.", "de febr.", "de març", "d’abr.", "de maig", "de juny", "de jul.", "d’ag.", "de set.",
+    "d’oct.", "de nov.", "de des.",
+];
+
+const CA_STANDALONE_MEDIUM: [&str; 12] = [
+    "gen.", "febr.", "març", "abr.", "maig", "juny", "jul.", "ag.", "set.", "oct.", "nov.", "des.",
+];
+
+const CA_LONG: [&str; 12] = [
+    "de gener", "de febrer", "de març", "d’abril", "de maig", "de juny", "de juliol",
+    "d’agost", "de setembre", "d’octubre", "de novembre", "de desembre",
 ];
 /// CLDR `be` abbreviated format months: three letters, no dot, and "мая" (the genitive) for May.
 const BE_MEDIUM: [&str; 12] =
@@ -616,6 +657,10 @@ pub fn initialize(preference: Preference, controlled: bool) {
     let simulated_format = std::env::var("PLXNATIVE_FORMAT_LOCALE").ok();
     #[cfg(feature = "hostsim")]
     let fmt = simulated_format.as_deref().or(fmt);
+    #[cfg(feature = "hostsim")]
+    let simulated_clock = std::env::var("PLXNATIVE_CLOCK").ok();
+    #[cfg(feature = "hostsim")]
+    let clock = simulated_clock.as_deref().filter(|v| matches!(*v, "12" | "24" | "locale")).or(clock);
     #[allow(unused_mut)]
     let mut cx = LocaleContext::resolve(preference, ui, fmt, clock, env.as_deref());
     #[cfg(feature = "hostsim")]
@@ -713,12 +758,34 @@ pub fn local_calendar_today() -> Option<[i32; 3]> {
     local_calendar_date(i64::try_from(seconds).ok()?)
 }
 
+/// The current Unix wall-clock timestamp for the application's playback clock. Only
+/// app::clock::unix_ms should call this; machines and screens receive time as frame data.
+pub fn unix_timestamp_ms() -> Option<i64> {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    i64::try_from(elapsed.as_millis()).ok().filter(|ms| *ms > 0)
+}
+
 /// A Unix timestamp as a calendar date in the operating system's timezone. Called while building
 /// cached presentation labels, never by data parsers or once per card per frame. Checked time_t conversion
 /// matters on the 32-bit television: an unrepresentable date remains unknown.
 pub fn local_calendar_date(seconds: i64) -> Option<[i32; 3]> {
     if seconds <= 0 { return None; }
     civil_date_of(libc::time_t::try_from(seconds).ok()?)
+}
+
+/// The local wall-clock hour and minute for a Unix timestamp, using the operating system's
+/// timezone rules (including daylight-saving transitions). A value outside this television's
+/// `time_t` range, or a timestamp the C library cannot convert, remains unknown.
+pub fn local_clock_time(seconds: i64) -> Option<[i32; 2]> {
+    if seconds <= 0 { return None; }
+    let stamp = libc::time_t::try_from(seconds).ok()?;
+    let mut out = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: both pointers are valid for localtime_r; the result is read only on success.
+    if unsafe { libc::localtime_r(&stamp, out.as_mut_ptr()) }.is_null() { return None; }
+    let local = unsafe { out.assume_init() };
+    Some([local.tm_hour, local.tm_min])
 }
 
 /// The civil date `stamp` falls on in the operating system's timezone, for any `time_t` (a stamp

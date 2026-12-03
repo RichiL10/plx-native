@@ -116,6 +116,31 @@ fn app_font(bold: bool) -> &'static CStr {
     })
 }
 
+/// The path [`app_font`] opens, as a path: for a caller that reads the face file itself and must read the
+/// one SDL_ttf opens (the HUD cost model's two faces, [`read_price_model`]).
+pub fn app_font_path(bold: bool) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    std::path::PathBuf::from(std::ffi::OsStr::from_bytes(app_font(bold).to_bytes()))
+}
+
+/// **The HUD price model, read from its two faces**: the whole-pixel advances of the font files `regular` and
+/// `bold` name (the paths [`app_font_path`] returns, `appfont.ttf` and `appfont-bold.ttf`), as the one
+/// [`WholePixelMeasure`](plx_base::fontcov::advances::WholePixelMeasure) every side of the HUD lint prices with.
+/// Blocking file IO and two parses of faces of ~400 KB each, so a frame never calls it: `hud_cli` reads the model
+/// for the command line, and the player-HUD driver reads it once, on the storage worker. The error is the first
+/// face that failed, as `path: reason`.
+pub fn read_price_model(
+    regular: &std::path::Path,
+    bold: &std::path::Path,
+) -> Result<plx_base::fontcov::advances::WholePixelMeasure, String> {
+    use plx_base::fontcov::advances::{Face, WholePixelMeasure};
+    let face = |path: &std::path::Path| {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Face::parse(&bytes).ok_or_else(|| format!("{}: unreadable metrics tables", path.display()))
+    };
+    Ok(WholePixelMeasure::new(face(regular)?, face(bold)?))
+}
+
 const VS_TEXT: &CStr = crate::gfx::glsl!("shaders/vs_text.vert");
 const FS_TEXT: &CStr = crate::gfx::glsl!("shaders/fs_text.frag");
 const FS_TEXT_FADE: &CStr = crate::gfx::glsl!("shaders/fs_text_fade.frag");
@@ -201,7 +226,20 @@ extern "C" {
     fn glUniform4fv(loc: c_int, count: c_int, value: *const f32);
     fn glUniform1i(loc: c_int, x: c_int);
     fn glUniform4f(loc: c_int, x: f32, y: f32, z: f32, w: f32);
-    fn glDrawArrays(mode: c_uint, first: c_int, count: c_int);
+    /// The raw import: only [`glDrawArrays`] below calls it.
+    #[link_name = "glDrawArrays"]
+    fn glDrawArrays_raw(mode: c_uint, first: c_int, count: c_int);
+}
+
+/// A draw call, booked in the straighten pass's ledger first with the extent it writes
+/// (`gfx::straighten::note_draw`): the pass draws over the boxes the frame drew into, and a glyph is a
+/// draw like any other. Shadows the raw import so the call sites below keep their spelling and add the
+/// extent ([`crate::gfx::set_rect`]'s answer for the quad's rect uniform); the same wrapper `gfx.rs` has.
+#[allow(non_snake_case)]
+#[inline(always)]
+unsafe fn glDrawArrays(mode: c_uint, first: c_int, count: c_int, extent: crate::gfx::straighten::Extent) {
+    crate::gfx::straighten::note_draw(extent);
+    glDrawArrays_raw(mode, first, count)
 }
 
 static mut TPROG: c_uint = 0;
@@ -316,8 +354,8 @@ pub fn draw_mask_inked(tex: c_uint, x: f32, y: f32, w: f32, h: f32, tint: *const
         }
         glUniform4fv(TLI_COL, 1, tint);
         glBindTexture(GL_TEXTURE_2D, tex);
-        glUniform4f(TLI_RECT, x, y, w, h);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        let ext = crate::gfx::set_rect(TLI_RECT, x, y, w, h);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
     }
     true
 }
@@ -471,6 +509,14 @@ pub fn capture_text_runs_for_test(f: impl FnOnce()) -> Vec<String> {
 /// Does the resident cache already hold this exact key? Unlike `text_tex`, this does not touch the
 /// LRU or the frame occupancy: merely observing a destination must not make it hot.
 fn cache_has(s: &[u8], sz: c_int, bold: c_int) -> bool {
+    // Host tests have no glyph cache: the residency ledger [`rasterise_warm`] writes is the cache
+    // there, so a string a drain made resident is not queued again, as on the device. Without it
+    // a recording walk repeated every frame requeues what the drain just rasterised and the queue
+    // of a page with more strings than one frame's budget never empties.
+    #[cfg(any(test, feature = "test-support"))]
+    if PREWARMED_FOR_TEST.with(|w| w.borrow().iter().any(|k| k.sz == sz && k.bold == bold && k.bytes == s)) {
+        return true;
+    }
     let hash = key_hash(s, sz, bold);
     unsafe {
         (&*addr_of!(TCACHE_A)).iter().any(|e| {
@@ -1678,9 +1724,7 @@ pub fn init_fonts_headless() -> Result<(), String> {
     if unsafe { *addr_of!(TEXT_OK) } != 0 {
         return Ok(());
     }
-    use std::os::unix::ffi::OsStrExt;
-    let faces = [app_font(false), app_font(true)]
-        .map(|face| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(face.to_bytes())));
+    let faces = [app_font_path(false), app_font_path(true)];
     unreadable_face(&faces).map_err(|reason| {
         format!(
             "{reason} (the faces are read from {}; set PLXNATIVE_APP_DIR to the directory holding \
@@ -2023,6 +2067,32 @@ pub fn text_width_tracked(s: *const c_char, sz: c_int, bold: c_int, letter_spaci
     }
     let text = unsafe { std::ffi::CStr::from_ptr(s) }.to_string_lossy();
     effective_tracking(&text, letter_spacing) * cluster_starts(&text).len().saturating_sub(1) as f32 + w
+}
+
+/// The px a `letter_spacing` tracking adds to (or, negative, takes from) `s`'s untracked width:
+/// the same gap count and the same right-to-left refusal [`text_width_tracked`] applies, for a
+/// caller whose widths come from somewhere else (a replayed `Measure`).
+pub fn tracking_extra(s: &str, letter_spacing: f32) -> f32 {
+    effective_tracking(s, letter_spacing) * cluster_starts(s).len().saturating_sub(1) as f32
+}
+
+/// Inter's ascent and descent in em (hhea 1984 / 494 of 2048): the font box a CSS line box is
+/// built around. SDL_ttf puts the baseline `ascent` rows under the surface top, so the same
+/// numbers locate where a design board's `line-height` puts the glyphs.
+pub const FONT_ASCENT_EM: f32 = 0.96875;
+pub const FONT_DESCENT_EM: f32 = 0.2412;
+
+/// **How far a CSS line box of height `leading` sets the cap top below the box top** for text of
+/// `sz` whose cap height is `cap_h`: the baseline stands `half-leading + ascent` under the box top,
+/// the cap top a cap height above it. Done the way Blink does it, which is what a board rendered
+/// in Chrome shows: ascent and descent each round to whole px, and the half-leading
+/// `(leading - (ascent + descent)) / 2` floors (negative when the line is tighter than the font
+/// box). `TextView` and `Label` anchor the CAP TOP on the y they are given, so a block a board
+/// specifies as a CSS box (`top`, `line-height`) draws at `box top + css_cap_drop(..)`.
+pub fn css_cap_drop(sz: c_int, leading: f32, cap_h: f32) -> f32 {
+    let sz = sz as f32;
+    let (ascent, descent) = ((FONT_ASCENT_EM * sz).round(), (FONT_DESCENT_EM * sz).round());
+    ((leading - (ascent + descent)) * 0.5).floor() + ascent - cap_h
 }
 
 /// `s`'s tracking as [`effective_tracking`] decides it, for the draw entry points that hold a
@@ -2806,16 +2876,16 @@ pub fn draw_text(
             if bind_ink(&clip) {
                 glUniform4fv(TLI_COL, 1, col);
                 glBindTexture(GL_TEXTURE_2D, p.tex);
-                glUniform4f(TLI_RECT, ox, oy, p.quad.w, p.quad.h);
-                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                let ext = crate::gfx::set_rect(TLI_RECT, ox, oy, p.quad.w, p.quad.h);
+                glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
                 return p.w;
             }
         }
         crate::gfx::use_prog(TPROG); // TL_SCREEN / TL_TEX / texture unit 0 set once at init
         glUniform4fv(TL_COL, 1, col);
         glBindTexture(GL_TEXTURE_2D, p.tex);
-        glUniform4f(TL_RECT, ox, oy, p.quad.w, p.quad.h);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        let ext = crate::gfx::set_rect(TL_RECT, ox, oy, p.quad.w, p.quad.h);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
         p.w
     }
 }
@@ -3032,8 +3102,8 @@ pub fn draw_text_fade(
         glUniform2f(TLF_VBOT, vb0, vb1);
         glBindTexture(GL_TEXTURE_2D, p.tex);
         let (ox, oy) = p.origin(zoom);
-        glUniform4f(TLF_RECT, ox, oy, p.quad.w, p.quad.h);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        let ext = crate::gfx::set_rect(TLF_RECT, ox, oy, p.quad.w, p.quad.h);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4, ext);
         p.w
     }
 }
@@ -3062,6 +3132,34 @@ mod tests {
             text_width_tracked(s.as_ptr(), 20, 0, 0.0).to_bits(),
             text_width(s.as_ptr(), 20, 0).to_bits()
         );
+    }
+
+    /// `tracking_extra` is exactly what `text_width_tracked` adds: the one rule a replayed
+    /// `Measure`'s caller and the live width share, and RTL text takes none.
+    #[test]
+    fn tracking_extra_is_what_the_tracked_width_adds() {
+        let s = std::ffi::CString::new("Settings").unwrap();
+        assert_eq!(
+            text_width_tracked(s.as_ptr(), 48, 1, -0.96),
+            text_width(s.as_ptr(), 48, 1) + tracking_extra("Settings", -0.96)
+        );
+        assert_eq!(tracking_extra("Settings", -0.96), -0.96 * 7.0);
+        assert_eq!(tracking_extra("e\u{301}x", 2.0), 2.0);
+        assert_eq!(tracking_extra("\u{627}\u{644}\u{639}", -1.0), 0.0, "right-to-left is never tracked");
+        assert_eq!(tracking_extra("anything", 0.0), 0.0);
+    }
+
+    /// The CSS line box, Blink's way: a line as tall as the (rounded) font box has no half-leading,
+    /// tightening it lifts the glyphs by the floored half of the difference. At the board's
+    /// 48 px / 1.05 the baseline is 42 px under the box top (47 ascent, 59 box, 50.4 line: floor of
+    /// -4.3 is -5), which a Chrome render of `Sv2s-R1` confirms (title box top 142, baseline 184).
+    #[test]
+    fn css_cap_drop_is_the_floored_half_leading_plus_the_ascent_above_the_cap() {
+        assert_eq!(css_cap_drop(48, 59.0, 35.0), 47.0 - 35.0, "no half-leading on the font box");
+        assert_eq!(css_cap_drop(48, 57.0, 35.0), 47.0 - 1.0 - 35.0);
+        assert_eq!(css_cap_drop(48, 48.0 * 1.05, 35.0), 42.0 - 35.0);
+        // the 26/34 sentence: ascent 25, box 31, half-leading floor(1.5) = 1, baseline 26 under it
+        assert_eq!(css_cap_drop(26, 34.0, 19.0), 26.0 - 19.0);
     }
 
     #[test]
@@ -3786,5 +3884,35 @@ mod cache_policy_tests {
         assert!(background_prewarm_pending(), "the old owner's drop left the new queue alone");
         clear_background_prewarm_owned(new);
         assert!(!background_prewarm_pending(), "the current owner clears it");
+    }
+}
+
+#[cfg(test)]
+mod price_model_tests {
+    //! [`read_price_model`], against the shipped faces and two broken ones.
+    use super::*;
+
+    /// **The HUD price model reads from the two shipped faces, and says which face it could not read.** The
+    /// model is `Send` (the player-HUD driver builds it on the storage worker and keeps it in the driver).
+    #[test]
+    fn the_price_model_reads_the_shipped_faces_and_names_the_one_it_cannot() {
+        fn is_send<T: Send>() {}
+        is_send::<plx_base::fontcov::advances::WholePixelMeasure>();
+        let pkg = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../pkg"));
+        let (regular, bold) = (pkg.join("appfont.ttf"), pkg.join("appfont-bold.ttf"));
+        let model = read_price_model(&regular, &bold).expect("the shipped faces parse");
+        assert!(model.face(false).width("Watchlist", 20) > 0.0 && model.face(true).width("Watchlist", 20) > 0.0);
+
+        let missing = pkg.join("missing.ttf");
+        let reason = read_price_model(&regular, &missing).err().expect("a missing bold face is an error");
+        assert!(reason.starts_with(&format!("{}: ", missing.display())), "{reason}");
+
+        let scratch = std::env::temp_dir().join(format!("plx-price-model-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let garbage = scratch.join("garbage.ttf");
+        std::fs::write(&garbage, b"not a font").unwrap();
+        let reason = read_price_model(&garbage, &bold).err().expect("a face without metrics tables is an error");
+        assert_eq!(reason, format!("{}: unreadable metrics tables", garbage.display()));
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }

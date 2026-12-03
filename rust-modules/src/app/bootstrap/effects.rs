@@ -19,6 +19,9 @@ fn content(arg: &plx_screens::registry::ContentArg) -> Value {
 fn argument(arg: &plx_screens::registry::AppArg) -> Result<Value, &'static str> {
     match arg {
         plx_screens::registry::AppArg::Home => Ok(json!("home")),
+        plx_screens::registry::AppArg::Library => Ok(json!("library")),
+        plx_screens::registry::AppArg::LibraryCollections { section } => Ok(json!({"library_collections":section})),
+        plx_screens::registry::AppArg::LibraryRecommended { section } => Ok(json!({"library_recommended":section})),
         plx_screens::registry::AppArg::Content(arg) => Ok(content(arg)),
         _ => Err("unsupported controlled navigation argument"),
     }
@@ -199,6 +202,7 @@ pub(crate) fn app(effect: &AppFx) -> Result<Value, &'static str> {
     Ok(match effect {
         AppFx::Session(command) => json!({"session":wire(command)?}),
         AppFx::SessionEffect(effect) => json!({"session_effect":wire(effect)?}),
+        AppFx::PlaybackTrace(plx_platform::playback_trace::Command::Status) => json!({"playback_trace":"status"}),
         AppFx::Preferences(_) => return Err("unsupported controlled preferences effect"),
         AppFx::Store(id, command) => json!({"store":id.ord().0,"command":store(command)?}),
         AppFx::StoreWork(work) => json!({"work":work_value(work)?}),
@@ -275,6 +279,7 @@ pub(crate) fn message(message: &AppMsg) -> Result<Value, &'static str> {
             SessionEvent::Pump => json!("pump"),
             _ => return Err("unsupported Home Session delivery"),
         },
+        AppMsg::PlaybackTrace(plx_platform::playback_trace::Status::Off) => json!({"playback_trace":"off"}),
         AppMsg::Store(command) => store(command)?,
         AppMsg::StoreWork(work) => work_value(work)?,
         AppMsg::HubsResult(result) => plx_data::pms::record::encode(result),
@@ -297,8 +302,11 @@ pub(crate) fn encode(effect: &Fx<super::super::bridge::AppHost>) -> Result<Value
                 NavOp::Present(a) => json!({"present":argument(a)?}),
                 NavOp::Replace(a) => json!({"replace":argument(a)?}),
                 NavOp::SelectTab(a) => json!({"select_tab":argument(a)?}),
+                NavOp::SelectTabWithChild { tab, child } =>
+                    json!({"select_tab_with_child":[argument(tab)?, argument(child)?]}),
                 NavOp::Pop => json!({"pop":true}),
                 NavOp::PopTo(id) => json!({"pop_to":id.0}),
+                NavOp::PopToArg(a) => json!({"pop_to_arg":argument(a)?}),
                 NavOp::Dismiss(id) => json!({"dismiss":id.0}),
                 NavOp::Cancel => json!({"cancel":true}),
             }
@@ -369,6 +377,16 @@ mod tests {
     use super::encode;
     use plx_screens::registry::AppArg;
     use plx_machine::machine::{Fx, NavOp};
+
+    #[test]
+    fn controlled_diagnostics_only_records_the_deterministic_off_query() {
+        use plx_platform::playback_trace::{Command, Status};
+        use plx_screens::registry::{AppFx, AppMsg};
+        assert_eq!(super::app(&AppFx::PlaybackTrace(Command::Status)), Ok(serde_json::json!({"playback_trace":"status"})));
+        assert_eq!(super::message(&AppMsg::PlaybackTrace(Status::Off)), Ok(serde_json::json!({"playback_trace":"off"})));
+        assert!(super::app(&AppFx::PlaybackTrace(Command::Start)).is_err());
+        assert!(super::message(&AppMsg::PlaybackTrace(Status::Recording)).is_err());
+    }
 
     #[test]
     fn controlled_content_records_preview_and_panel_payloads() {

@@ -91,6 +91,9 @@ pub struct PmsMovie {
     /// only thing that can keep an UNPINNED library's items off Home without a per-library fetch.
     pub sec: i64,
     pub title: String,
+    /// Edition identity, presented in the hero's metadata rather than appended to its title.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub edition: String,
     pub year: c_int,
     pub rating: String,
     pub dur_ns: i64,
@@ -100,6 +103,10 @@ pub struct PmsMovie {
     /// still, empty on everything else. A landscape tile draws this; a portrait card draws `thumb`.
     pub still: String,
     pub art: String,
+    /// PMS's stamped clearLogo path. `None` preserves the legacy lookup for rows without
+    /// `Image[]`, and an empty string means the list contains no usable logo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo: Option<String>,
     pub summary: String,
     pub rk: String,
     pub vcodec: String,
@@ -154,9 +161,12 @@ pub struct PmsMovie {
     /// A SMART collection (`smart="1"`): a saved filter, not a hand-picked set.
     #[serde(default, skip_serializing_if = "is_false")]
     pub smart: bool,
-    /// The first `Genre` tag, or `None`.
+    /// The primary genre, or `None`. Movies and shows skip blank tags.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub genre: Option<String>,
+    /// The next distinct nonblank Genre tag for movie and show hero metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_genre: Option<String>,
     /// The first media's `videoResolution` (`4k`, `1080`, `720`, `sd` …), or `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_resolution: Option<String>,
@@ -555,6 +565,13 @@ fn fill_caption_facts(m: &mut PmsMovie, it: &plx_plex::plex::Metadata) {
     // The wire half is `Metadata::listing_facts`, the one rule the Watchlist's matched copies read too.
     let facts = it.listing_facts();
     m.genre = facts.genre;
+    if matches!(m.kind, KIND_MOVIE | KIND_SHOW) {
+        let mut genres = it.genre.iter().map(|tag| tag.tag.trim()).filter(|tag| !tag.is_empty());
+        if m.genre.is_none() {
+            m.genre = genres.next().map(str::to_owned);
+        }
+        m.secondary_genre = genres.find(|tag| m.genre.as_deref() != Some(*tag)).map(str::to_owned);
+    }
     m.video_resolution = facts.video_resolution;
     m.hdr = facts.hdr;
     m.audience_rating = facts.audience_rating;
@@ -578,6 +595,7 @@ pub fn parse_item(it: &plx_plex::plex::Metadata, sid: ServerId) -> PmsMovie {
         sec: it.library_section_id,
         ..Default::default()
     };
+    m.edition = clean(&it.edition_title);
     m.aired = clean(&it.originally_available_at);
     m.guid = it.guid_hex();
     m.show_guid = it.show_guid_hex();
@@ -669,6 +687,7 @@ pub fn parse_item(it: &plx_plex::plex::Metadata, sid: ServerId) -> PmsMovie {
         String::new()
     };
     m.art = clean(&it.art);
+    m.logo = it.clear_logo().map(str::to_owned);
     m.summary = clean(&it.summary);
     m.rk = clean(&it.rating_key);
     // the default version: codecs + Part[0].key (movies/episodes; a show container has none)
@@ -4268,6 +4287,43 @@ pub fn seed_continue_window_for_test(state: &mut PmsState, adapter: &Arc<PmsAdap
     commit(state, build);
 }
 
+/// Test hook: ONE server's Continue Watching answer lands on the store the way a whole-source answer
+/// lands it (`landed_ok`, `settle_deck`, the merge, the commit), so a test sees what a household sees
+/// when its servers answer one after the other, in either order. `cards` is `(rating key, last viewed)`,
+/// newest first (empty for a server with nothing to continue), and `slot` names the server; the first
+/// call starts from an empty table. The hook lands a first answer, or a refresh whose reload failed
+/// (both join the deck through `place`); a refresh whose reload succeeds goes through `deck::reload`,
+/// which this hook does not stand for.
+#[cfg(any(test, feature = "test-support"))]
+pub fn land_deck_lane_for_test(state: &mut PmsState, adapter: &Arc<PmsAdapter>, slot: u16, cards: &[(&str, i64)]) {
+    plx_base::testlock::assert_held("the pms hub catalog (land_deck_lane_for_test)");
+    let scope = BrowseScope::standalone();
+    if state.srcs.is_empty() { reset_with_scope(state, adapter, &scope); }
+    let sid = ServerId::from_raw(slot);
+    let cw: Vec<CwItem> = cards.iter().enumerate().map(|(position, &(rk, last_viewed_at))| CwItem {
+        last_viewed_at,
+        m: Arc::new(PmsMovie { sid, rk: rk.into(), title: rk.into(), thumb: "/t".into(), art: "/a".into(), ..Default::default() }),
+        position,
+    }).collect();
+    let key = |card: Option<&(&str, i64)>| card.map_or_else(String::new, |card| card.0.to_string());
+    // A server with nothing to continue keeps the default lane, as `project_deck` leaves it.
+    let lane = if cards.is_empty() { deck::Lane::default() }
+        else { deck::Lane::preview(&key(cards.first()), &key(cards.last()), cards.len(), cards.len(), true) };
+    let mut srcs = std::mem::take(&mut state.srcs);
+    let at = srcs.iter().position(|source| source.sid == sid).unwrap_or_else(|| {
+        srcs.push(Src::new(sid, String::new(), &registry_keys_for_test()));
+        srcs.len() - 1
+    });
+    srcs[at].ledger = state.ledger.clone();
+    landed_ok(&mut srcs[at], SourceBuild { cw, lane, shelves: Vec::new() });
+    settle_deck(&mut srcs, true);
+    let build = merge_with_scope(&srcs, &scope);
+    state.srcs = srcs;
+    remember_roster(state, &scope);
+    state.seen_facts = facts_key();
+    commit(state, build);
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub fn reverse_test_hubs(state: &mut PmsState) {
     plx_base::testlock::assert_held("the pms hub catalog (reverse_test_hubs)");
@@ -4524,16 +4580,29 @@ mod caption_fact_tests {
 
     #[test]
     fn a_movie_carries_genre_resolution_hdr_score_and_added_at() {
-        let m = row(r#"{"type":"movie","title":"M","ratingKey":"1","audienceRating":7.8,"addedAt":1700000000,
+        let m = row(r#"{"type":"movie","title":"M","editionTitle":"Director’s Cut","ratingKey":"1","audienceRating":7.8,"addedAt":1700000000,
             "Genre":[{"tag":"Drama"},{"tag":"Crime"}],
             "Media":[{"videoResolution":"4k","Part":[{"Stream":[
                 {"streamType":1,"colorTrc":"smpte2084"},{"streamType":2}]}]}]}"#);
+        assert_eq!(m.edition, "Director’s Cut");
         assert_eq!(m.genre.as_deref(), Some("Drama"), "the FIRST genre");
+        assert_eq!(m.secondary_genre.as_deref(), Some("Crime"));
         assert_eq!(m.video_resolution.as_deref(), Some("4k"));
         assert!(m.hdr);
         assert_eq!(m.audience_rating, Some(7.8));
         assert_eq!(m.added_at, Some(1_700_000_000));
         assert!(!m.smart && m.leaf_count.is_none() && m.child_count == 0);
+    }
+
+    #[test]
+    fn movie_and_show_genres_skip_blank_and_duplicate_tags() {
+        for kind in ["movie", "show"] {
+            let m = row(&format!(r#"{{"type":"{kind}","Genre":[
+                {{"tag":null}},{{"tag":" Drama "}},{{"tag":"Drama"}},{{"tag":" "}},{{"tag":"Crime"}}
+            ]}}"#));
+            assert_eq!(m.genre.as_deref(), Some("Drama"));
+            assert_eq!(m.secondary_genre.as_deref(), Some("Crime"));
+        }
     }
 
     #[test]

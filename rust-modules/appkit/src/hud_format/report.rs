@@ -1,15 +1,17 @@
 //! **The lint report: findings as the JSON the plan's "Lint" item names, and as plain text.**
 //!
-//! `plxnative-sim --hud-lint <file> [--format text|json]` (PR5d) prints through [`json_text`] and
-//! [`text`]; the registry's CI reads the JSON. The shape is exactly the plan's, and nothing more:
+//! `plxnative-sim --hud-lint <file> [--format text|json]` prints through the `_with_costs` forms,
+//! [`json_text_with_costs`] and [`text_with_costs`] (the findings, then every state's cost: see "Cost lines"
+//! below); the registry's CI reads that JSON. [`json_text`] and [`text`] are the findings alone, which is all
+//! the findings-only helper produces. The findings' shape is exactly the plan's, and nothing more:
 //!
 //! ```text
-//! {"lint": 1, "file": "<name>", "findings": [
-//!   {"code": "HUD-E0301", "severity": "error", "path": "/layout/block/2/cells/0/segment/items/1/command",
+//! {"protocol": 1, "file": "<name>", "package_sha256": null, "findings": [
+//!   {"code": "HUD-E0301", "severity": "error", "file": "hud.json", "path": "/layout/block/2/cells/0/segment/items/1/command",
 //!    "rule": "command-known", "message": "...", "hint": "...", "nearest": ["seek"]}]}
 //! ```
 //!
-//! `path` is [`Finding::pointer`], an RFC 6901 pointer. The findings are sorted by pointer, so one round
+//! `path` is [`Finding::pointer`], an RFC 6901 pointer. The findings are sorted by archive member and document-local pointer, so one round
 //! fixes many: tokens compare as the document reads (an array index by its number, so `/block/2` comes before
 //! `/block/10`), a key by its text. Findings at one pointer keep the order they were reported in, EXCEPT that
 //! findings carrying a lint [`Context`] sort among themselves by `(code, lang, state, slot, message)` (and
@@ -19,7 +21,7 @@
 //! **Context.** A finding the lint produced against a compiled package carries a [`Context`]; its JSON
 //! gains a `context` object holding only the keys that are set: `lang`, `state`, `slot`, `rects` (each
 //! `{name, x, y, w, h}`) and `text` (`{string, measured, room}`). A finding with no context prints
-//! exactly the seven keys above and nothing else. Object keys come out in `serde_json`'s sorted order
+//! exactly the eight keys above and nothing else. Object keys come out in `serde_json`'s sorted order
 //! (`Map` is a `BTreeMap`; there is no insertion-order feature in this build), which is deterministic: so
 //! `context` sits between `code` and `hint`, and its own keys read `lang, rects, slot, state, text`.
 //!
@@ -28,12 +30,20 @@
 //! between languages prints one line per language, and the lines must differ. The rects and the measured text
 //! are the JSON's; a lint message names the string itself.
 //!
+//! **Cost lines** ([`StateCostLine`], `docs/hud-plugins.md`, "Cost" and "LLM authoring" item 2) are information, not
+//! findings: they never change the exit code. [`to_json_with_costs`] adds a top-level `costs` array to the report,
+//! one object per state (`state`, `slot`, `class`, optionally `lang`, the `cost` and `ceiling` objects of the four
+//! terms, and `over`, the names of the terms above the ceiling), in the compiler's state order; [`text_with_costs`]
+//! prints one `cost` line per state after the findings. [`to_json`] and [`text`] are the findings alone.
+//!
 //! This module is PURE: findings in, text out.
 
 use std::cmp::Ordering;
 
 use plx_ui::rec::strict_json::{Map, Number, Value};
 
+use super::lint_cost::{Ceiling, StateCostLine};
+use super::compile::Cost;
 use super::{Context, Finding};
 
 /// The `lint` key's value: the version of this report shape.
@@ -96,7 +106,7 @@ fn tie_break(a: &Finding, b: &Finding) -> Ordering {
 /// The findings in report order (see the module doc). The sort is stable.
 pub fn sorted(findings: &[Finding]) -> Vec<&Finding> {
     let mut out: Vec<&Finding> = findings.iter().collect();
-    out.sort_by(|a, b| pointer_order(&a.pointer, &b.pointer).then_with(|| tie_break(a, b)));
+    out.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| pointer_order(&a.pointer, &b.pointer)).then_with(|| tie_break(a, b)));
     out
 }
 
@@ -151,6 +161,7 @@ fn finding_json(f: &Finding) -> Value {
         Value::String(f.severity.as_str().to_owned()),
     );
     map.insert("path".to_owned(), Value::String(f.pointer.clone()));
+    map.insert("file".to_owned(), f.file.as_ref().map_or(Value::Null, |file| Value::String(file.clone())));
     map.insert("rule".to_owned(), Value::String(f.rule.to_owned()));
     map.insert("message".to_owned(), Value::String(f.message.clone()));
     map.insert("hint".to_owned(), Value::String(f.hint.clone()));
@@ -167,7 +178,8 @@ fn finding_json(f: &Finding) -> Value {
 /// The report of `findings` for the package called `file`.
 pub fn to_json(file: &str, findings: &[Finding]) -> Value {
     let mut map = Map::new();
-    map.insert("lint".to_owned(), Value::from(REPORT_VERSION));
+    map.insert("protocol".to_owned(), Value::from(REPORT_VERSION));
+    map.insert("package_sha256".to_owned(), Value::Null);
     map.insert("file".to_owned(), Value::String(file.to_owned()));
     map.insert(
         "findings".to_owned(),
@@ -181,8 +193,94 @@ pub fn json_text(file: &str, findings: &[Finding]) -> String {
     format!("{:#}\n", to_json(file, findings))
 }
 
+pub fn digest_hex(digest: [u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Bind a report to complete artifact bytes. A source/IO limit failure keeps a null digest.
+pub fn with_digest(mut report: Value, digest: Option<[u8; 32]>) -> Value {
+    if let Value::Object(fields) = &mut report {
+        fields.insert("package_sha256".to_owned(), digest.map_or(Value::Null, |digest| Value::String(digest_hex(digest))));
+    }
+    report
+}
+
+/// A cost's four terms as the JSON object the report prints.
+fn terms_json(draw_ops: u64, glyph_runs: u64, texture_bytes: u64, blended_px: u64) -> Value {
+    let mut map = Map::new();
+    for (key, value) in [("draw_ops", draw_ops), ("glyph_runs", glyph_runs), ("texture_bytes", texture_bytes), ("blended_px", blended_px)] {
+        map.insert(key.to_owned(), Value::from(value));
+    }
+    Value::Object(map)
+}
+
+fn cost_json(c: &Cost) -> Value {
+    terms_json(c.draw_ops as u64, c.glyph_runs as u64, c.texture_bytes, c.blended_px)
+}
+
+fn ceiling_json(c: &Ceiling) -> Value {
+    terms_json(c.draw_ops as u64, c.glyph_runs as u64, c.texture_bytes, c.blended_px)
+}
+
+fn cost_line_json(l: &StateCostLine) -> Value {
+    let mut map = Map::new();
+    map.insert("state".to_owned(), Value::String(l.state.clone()));
+    map.insert("slot".to_owned(), Value::String(l.slot.to_owned()));
+    map.insert("class".to_owned(), Value::String(l.class.name().to_owned()));
+    if let Some(lang) = &l.lang {
+        map.insert("lang".to_owned(), Value::String(lang.clone()));
+    }
+    map.insert("cost".to_owned(), cost_json(&l.cost));
+    map.insert("ceiling".to_owned(), ceiling_json(&l.ceiling));
+    map.insert("over".to_owned(), Value::Array(l.over.iter().map(|o| Value::String(o.term.name().to_owned())).collect()));
+    Value::Object(map)
+}
+
+/// [`to_json`] with the `costs` array (see the module doc).
+pub fn to_json_with_costs(file: &str, findings: &[Finding], costs: &[StateCostLine]) -> Value {
+    let mut json = to_json(file, findings);
+    if let Value::Object(map) = &mut json {
+        map.insert("costs".to_owned(), Value::Array(costs.iter().map(cost_line_json).collect()));
+    }
+    json
+}
+
+/// [`to_json_with_costs`] as printed: pretty, with one trailing newline.
+pub fn json_text_with_costs(file: &str, findings: &[Finding], costs: &[StateCostLine]) -> String {
+    format!("{:#}\n", to_json_with_costs(file, findings, costs))
+}
+
+/// One cost line: the state, its class, each term against its ceiling, and the terms that are over.
+fn cost_line(file: &str, l: &StateCostLine) -> String {
+    let (c, k) = (&l.cost, &l.ceiling);
+    let mut out = format!(
+        "{file}: cost {} {} ({}): draw_ops {}/{}, glyph_runs {}/{}, texture_bytes {}/{}, blended_px {}/{}",
+        l.state, l.slot, l.class.name(), c.draw_ops, k.draw_ops, c.glyph_runs, k.glyph_runs, c.texture_bytes, k.texture_bytes,
+        c.blended_px, k.blended_px
+    );
+    if let Some(lang) = &l.lang {
+        out.push_str(&format!(" [{lang}]"));
+    }
+    if !l.over.is_empty() {
+        let names: Vec<&str> = l.over.iter().map(|o| o.term.name()).collect();
+        out.push_str(&format!(" | over: {}", names.join(", ")));
+    }
+    out
+}
+
+/// [`text`], then one `cost` line per state in the compiler's order, each ending in a newline.
+pub fn text_with_costs(file: &str, findings: &[Finding], costs: &[StateCostLine]) -> String {
+    let mut out = text(file, findings);
+    for l in costs {
+        out.push_str(&cost_line(file, l));
+        out.push('\n');
+    }
+    out
+}
+
 /// One line of a finding, with no line break in it: a control character of the message becomes a space.
 fn line(file: &str, f: &Finding) -> String {
+    let file = f.file.as_deref().unwrap_or(file);
     let mut out = format!(
         "{file}#{}: {} {} {}: {}",
         f.pointer,
@@ -239,9 +337,9 @@ mod tests {
             "unknown command skip_back",
         )
         .with_nearest(nearest("seeq", ["seek", "next"]));
-        let json = to_json("my.plxhud.json", &[f]);
-        assert_eq!(json["lint"], 1);
-        assert_eq!(json["file"], "my.plxhud.json");
+        let json = to_json("my.plxhud", &[f]);
+        assert_eq!(json["protocol"], 1);
+        assert_eq!(json["file"], "my.plxhud");
         let found = &json["findings"][0];
         let keys: Vec<&str> = found
             .as_object()
@@ -251,7 +349,7 @@ mod tests {
             .collect();
         assert_eq!(
             keys,
-            ["code", "hint", "message", "nearest", "path", "rule", "severity"]
+            ["code", "file", "hint", "message", "nearest", "path", "rule", "severity"]
         );
         assert_eq!(found["code"], "HUD-E0301");
         assert_eq!(found["severity"], "error");
@@ -259,7 +357,7 @@ mod tests {
         assert_eq!(found["rule"], "command-known");
         assert_eq!(found["hint"], "write it right");
         assert_eq!(found["nearest"], serde_json_array(&["seek", "next"]));
-        assert_eq!(json.as_object().unwrap().len(), 3, "{json:#}");
+        assert_eq!(json.as_object().unwrap().len(), 4, "{json:#}");
     }
 
     fn serde_json_array(names: &[&str]) -> Value {
@@ -275,6 +373,63 @@ mod tests {
     fn a_finding_without_nearest_names_carries_an_empty_array() {
         let json = to_json("f", &[finding(&codes::E0103, "/layout", "missing")]);
         assert_eq!(json["findings"][0]["nearest"], Value::Array(Vec::new()));
+    }
+
+    fn cost_line_of(lang: Option<&str>, blended_px: u64) -> StateCostLine {
+        use crate::hud_format::compile::Cost;
+        use crate::hud_format::lint_cost::{ceiling, over, Class};
+        let cost = Cost { draw_ops: 9, glyph_runs: 6, texture_bytes: 49_152, blended_px };
+        let class = Class::Compact;
+        StateCostLine {
+            lang: lang.map(str::to_owned),
+            state: "compact,movie".to_owned(),
+            slot: "discs",
+            class,
+            over: over(ceiling(class), &cost),
+            cost,
+            ceiling: ceiling(class),
+        }
+    }
+
+    #[test]
+    fn the_costs_array_is_added_to_the_plans_three_keys_and_findings_alone_are_unchanged() {
+        // a cost AT the compact ceiling passes, one px above it is over (whatever the ceiling is)
+        let at = crate::hud_format::lint_cost::MAX_COMPACT_BLENDED_PX;
+        let costs = [cost_line_of(None, at), cost_line_of(Some("de"), at + 1)];
+        let json = to_json_with_costs("f", &[], &costs);
+        assert_eq!(json.as_object().unwrap().len(), 5, "{json:#}");
+        assert_eq!(to_json("f", &[]).as_object().unwrap().len(), 4, "findings alone: lint, file, findings");
+        let [shared, de] = json["costs"].as_array().unwrap().as_slice() else { panic!("two lines: {json:#}") };
+        fn keys(v: &Value) -> Vec<&str> {
+            v.as_object().unwrap().keys().map(String::as_str).collect()
+        }
+        assert_eq!(keys(shared), ["ceiling", "class", "cost", "over", "slot", "state"], "no lang when shared");
+        assert_eq!(keys(de), ["ceiling", "class", "cost", "lang", "over", "slot", "state"]);
+        assert_eq!(shared["class"], "compact");
+        assert_eq!(shared["cost"]["blended_px"], at);
+        assert_eq!(shared["ceiling"]["blended_px"], at);
+        assert_eq!(shared["over"], Value::Array(Vec::new()));
+        assert_eq!(de["over"], serde_json_array(&["blended_px"]));
+        assert!(json_text_with_costs("f", &[], &costs).ends_with("}\n"));
+    }
+
+    #[test]
+    fn a_cost_line_prints_after_the_findings_and_marks_the_terms_over() {
+        let f = finding(&codes::E0104, "/layout", "x");
+        use crate::hud_format::lint_cost::{MAX_COMPACT_BLENDED_PX as PX, MAX_COMPACT_DRAW_OPS as OPS, MAX_COMPACT_GLYPH_RUNS as RUNS, MAX_COMPACT_TEXTURE_BYTES as TEX};
+        let out = text_with_costs("f.json", &[f], &[cost_line_of(Some("de"), PX + 1)]);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        assert!(lines[0].starts_with("f.json#/layout: error HUD-E0104"), "{out}");
+        assert_eq!(
+            lines[1],
+            format!(
+                "f.json: cost compact,movie discs (compact): draw_ops 9/{OPS}, glyph_runs 6/{RUNS}, texture_bytes 49152/{TEX}, \
+                 blended_px {}/{PX} [de] | over: blended_px",
+                PX + 1
+            )
+        );
+        assert_eq!(text_with_costs("f", &[], &[]), "");
     }
 
     #[test]
@@ -339,7 +494,7 @@ mod tests {
         let mut f = finding(&codes::E0102, "/layout/blok", "unknown key\nblok");
         f.nearest = vec!["block".to_owned()];
         let out = text(
-            "p.plxhud.json",
+            "p.plxhud",
             &[f, finding(&codes::E0103, "", "no format")],
         );
         let lines: Vec<&str> = out.lines().collect();
@@ -347,11 +502,11 @@ mod tests {
         assert!(out.ends_with('\n'));
         assert_eq!(
             lines[0],
-            "p.plxhud.json#: error HUD-E0103 key-required: no format | hint: write it right"
+            "p.plxhud#: error HUD-E0103 key-required: no format | hint: write it right"
         );
         assert_eq!(
             lines[1],
-            "p.plxhud.json#/layout/blok: error HUD-E0102 key-known: unknown key blok | hint: write it right | nearest: block"
+            "p.plxhud#/layout/blok: error HUD-E0102 key-known: unknown key blok | hint: write it right | nearest: block"
         );
     }
 
@@ -375,13 +530,13 @@ mod tests {
                 "a and b overlap",
             ),
         ];
-        let out = text("p.plxhud.json", &found);
+        let out = text("p.plxhud", &found);
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 2, "{out:?}");
         assert_ne!(lines[0], lines[1]);
         assert_eq!(
             lines[0],
-            "p.plxhud.json#/layout/block/0: error HUD-E1001 z-overlap: a and b overlap [de, compact, discs] | hint: h"
+            "p.plxhud#/layout/block/0: error HUD-E1001 z-overlap: a and b overlap [de, compact, discs] | hint: h"
         );
         assert!(lines[1].contains("[fr, compact, discs]"), "{}", lines[1]);
         // a finding that is the same in every language has no language to print, and one with no context
@@ -441,7 +596,7 @@ mod tests {
     #[test]
     fn a_finding_without_context_prints_exactly_the_seven_keys() {
         let json = to_json("f", &[finding(&codes::E0104, "/a", "m")]);
-        assert_eq!(keys(&json["findings"][0]), ["code", "hint", "message", "nearest", "path", "rule", "severity"]);
+        assert_eq!(keys(&json["findings"][0]), ["code", "file", "hint", "message", "nearest", "path", "rule", "severity"]);
         // An empty context is no context.
         let empty = Finding::new(&codes::E0104, "/a", "m", "h").with(Context::default());
         assert_eq!(to_json("f", &[empty])["findings"][0].get("context"), None);
@@ -453,7 +608,7 @@ mod tests {
             .with(Context { lang: Some("de".to_owned()), ..Context::default() });
         let json = to_json("f", &[lang_only]);
         let found = &json["findings"][0];
-        assert_eq!(keys(found), ["code", "context", "hint", "message", "nearest", "path", "rule", "severity"]);
+        assert_eq!(keys(found), ["code", "context", "file", "hint", "message", "nearest", "path", "rule", "severity"]);
         assert_eq!(keys(&found["context"]), ["lang"]);
         assert_eq!(found["context"]["lang"], "de");
 

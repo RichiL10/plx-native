@@ -3,12 +3,12 @@
 //! invariants ([`reach`], [`validate`], entered through [`check`]), the layout compiler ([`compile`]: the
 //! rects and the draw list of every state `reach` enumerates), and the finding every one of them reports.
 //!
-//! A HUD package is declarative DATA, never code (D1): one UTF-8 JSON file, assets inline. This module is
+//! A HUD package is declarative DATA, never code (D1): a bounded ZIP archive containing separate manifest, HUD and SVG members. This module is
 //! PURE: no IO, no globals, no clock, no `cfg(test)` fork. Bytes go in; a typed [`parse::Package`] and a
 //! list of [`Finding`]s come out, and [`compile::compile`] lays a package out given a text measurer and the
-//! app's labels. [`lint`] runs the whole pipeline over a package's text in every shipped language and
+//! app's labels. [`lint`] runs the whole pipeline over a resolved package in every shipped language and
 //! reports every finding, the geometric invariants (`lint_zorder`, `lint_safe`, `lint_band`, `lint_menus`,
-//! `lint_text`, `lint_size`) among them. [`schema_emit`] serializes the descriptor table to the published
+//! `lint_text`, `lint_size`, `lint_travel`) among them. [`schema_emit`] serializes the descriptor table to the published
 //! JSON Schema, and [`report`] prints findings as the lint JSON and as text.
 //!
 //! ## The finding
@@ -26,17 +26,21 @@
 //! * a missing required key: the OBJECT's pointer (the one that lacks it);
 //! * a wrong type or value: the VALUE's pointer;
 //! * JSON syntax: `""`;
-//! * the version gate: `/format`;
+//! * the version gates: `/package_format` and `/hud/format`;
 //! * an SVG asset: the asset string's pointer, `/assets/<id>`.
 
+pub mod admit; // `admit`: the verdict a package gets when it is installed or listed: loadable, unloadable on this app (and why), or invalid
+pub mod bundle;
 pub mod clocks; // the playbar's two clocks as app text: their widest strings and the rects the layout and the lint see
 pub mod compile; // `compile`: a parsed package laid out in every reachable state: the rects the player reads and the draw list (docs/hud-plugins.md, "Architecture")
-pub mod lint; // `lint`: the whole pipeline over a package's text, per language: parse, reach, compile, then the geometric checks below
+pub mod lint; // `lint`: the whole pipeline over a resolved package, per language: parse, reach, compile, then the geometric checks below
 mod lint_band; // I6: the caption band respects the player's minimum controls top
+pub mod lint_cost; // I12: the cost ceilings, measured on the television, and the comparison a state's cost is held to
 mod lint_menus; // I7: the two player menus place through the shared placer (M1-M4)
 mod lint_safe; // I5: SAFE
 mod lint_size; // MIN_CONTROL_SIZE, and the compile's item-keyed finding
 mod lint_text; // I10: app text fits
+mod lint_travel; // D6: the tabs and an open modal page do not share a height, so the way into the page has a direction
 mod lint_zorder; // I4: the z-order census
 pub mod parse;
 pub mod reach; // `check`: reachability R1-R4 and the folds over the HUD's state graph, then `validate`'s invariants
@@ -46,12 +50,18 @@ pub mod schema_emit;
 pub mod svg_subset;
 pub mod validate; // the package-level invariants no geometry is needed for (I3, I9, I11)
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures;
+
 pub use reach::{check, Checked, Fold, Slot};
 
 /// **`builtin:classic`, as the bytes the app ships**: the one place the package is embedded
 /// (`include_str!`). The player compiles exactly these bytes ([`crate::player_hud::loaded`]), the
 /// tests parse exactly these bytes, and `--hud-export builtin:classic` prints exactly these bytes.
-pub const CLASSIC_PACKAGE: &str = include_str!("hud_format/fixtures/classic.plxhud.json");
+pub const CLASSIC_PACKAGE: &[u8] = include_bytes!("hud_format/fixtures/classic.plxhud");
+
+#[cfg(any(test, feature = "test-support"))]
+pub const CLASSIC_HUD: &str = include_str!("hud_format/fixtures/classic/hud.json");
 
 #[cfg(test)]
 mod tests; // the corpus of valid and invalid packages, the seeded mutation tests and the table-vs-parser drift test
@@ -101,6 +111,8 @@ pub struct Finding {
     pub severity: Severity,
     /// An RFC 6901 JSON pointer into the package (see the module doc for which pointer a finding names).
     pub pointer: String,
+    /// Canonical bundle member containing the finding. Archive-level findings have no member.
+    pub file: Option<String>,
     /// [`Code::rule`].
     pub rule: &'static str,
     /// What is wrong, in one sentence. The version gate's message is [`REASON_NEWER`] / [`REASON_OLDER`].
@@ -166,6 +178,7 @@ impl Finding {
             code: code.id,
             severity: code.severity,
             pointer: pointer.into(),
+            file: None,
             rule: code.rule,
             message: message.into(),
             hint: hint.into(),
@@ -201,9 +214,9 @@ pub const REASON_NEWER: &str = "Made for a newer PlxNative";
 /// The user-facing reason for a `format` whose major is below what this app supports.
 pub const REASON_OLDER: &str = "Uses an older HUD format";
 
-/// The embedded classic package (`builtin:classic`), byte for byte the file `fixtures/classic.plxhud.json`:
+/// The embedded classic package (`builtin:classic`), byte for byte the file `fixtures/classic.plxhud`:
 /// what `plxnative-sim --hud-export builtin:classic` prints and the package the lint's goldens run.
-pub const BUILTIN_CLASSIC: &str = include_str!("hud_format/fixtures/classic.plxhud.json");
+pub const BUILTIN_CLASSIC: &[u8] = CLASSIC_PACKAGE;
 
 /// `base` followed by one more reference token, RFC 6901-escaped (`~` is `~0`, `/` is `~1`). `base` is
 /// `""` for the document.
@@ -285,7 +298,7 @@ fn edit_distance(a: &[char], b: &[char]) -> usize {
 
 /// Every finding code, frozen. Each const is a [`Code`]; [`ALL`] lists them in id order (string order,
 /// so every `E` before every `W`). The doc line says when the code is emitted. The `06xx` and `10xx` to
-/// `13xx` families are the lint's (`super::lint`): they need a compiled package, and a language, a state
+/// `15xx` families are the lint's (`super::lint`): they need a compiled package, and a language, a state
 /// and a slot for context. `M5` of the menus rule (the overscan audit reads the placer) has no code here:
 /// it is the renderer's, in PR7.
 pub mod codes {
@@ -341,12 +354,12 @@ pub mod codes {
         /// Parameters that may not combine (`seek` with a numeric `by` and a `dir`, `by: "setting"`
         /// without one). Pointer: the item's.
         E0305 = (Error, "HUD-E0305", "command-param-combination");
-        /// `format` is not `"MAJOR.MINOR"`. Pointer `/format`. The version gate's whole answer.
+        /// `format` is not `"MAJOR.MINOR"`. Pointer `/package_format` or `/hud/format`. The version gate's whole answer.
         E0401 = (Error, "HUD-E0401", "format-malformed");
-        /// `format`'s minor is above the highest this app supports for its major. Pointer `/format`;
+        /// `format`'s minor is above the highest this app supports for its major. Pointer `/package_format` or `/hud/format`;
         /// message [`REASON_NEWER`](super::REASON_NEWER).
         E0402 = (Error, "HUD-E0402", "format-newer-minor");
-        /// `format`'s major is not one this app supports. Pointer `/format`; message
+        /// `format`'s major is not one this app supports. Pointer `/package_format` or `/hud/format`; message
         /// [`REASON_NEWER`](super::REASON_NEWER) for a higher major, [`REASON_OLDER`](super::REASON_OLDER)
         /// for a lower.
         E0403 = (Error, "HUD-E0403", "format-major");
@@ -416,6 +429,10 @@ pub mod codes {
         /// I9: a palette in the package whose id is `builtin:classic`, which declares none. Pointer
         /// `/palette`.
         E0902 = (Error, "HUD-E0902", "builtin-no-palette");
+        /// A playbar's containing band must explicitly keep its chrome steady during scrub. Pointer: the band's chrome.
+        E0904 = (Error, "HUD-E0904", "playbar-steady");
+        /// Card templates are decorative; descendants cannot register independent focus stops.
+        E0905 = (Error, "HUD-E0905", "card-decoration-only");
         /// I4: two interactive rects of the SAME `z` overlap in a state (a lower-`z` group may underlie a
         /// higher one, as the scrub grab band does). Pointer: the later control's item. Context: `state`,
         /// `slot`, the two `rects`.
@@ -458,6 +475,21 @@ pub mod codes {
         /// menu`; the finding is on the later opener). Pointer: the opener's item. Context: `state`, `slot`,
         /// and the rects named above.
         E1303 = (Error, "HUD-E1303", "menu-side");
+        /// I12: a state's cost is above its class's ceiling in at least one term (`lint_cost`: the maximum of
+        /// that term over the states of the class that were run on the television). Pointer: `/layout`.
+        /// Context: `lang`, `state`, `slot`. The message names the class, each term over as `value > ceiling`
+        /// and the three ops that weigh most (their pointers, blended px, texture bytes and glyph runs).
+        E1401 = (Error, "HUD-E1401", "cost-ceiling");
+        /// D6 (travel): in a `modal` package, in a state with a section open whose page places stops, a tab pill
+        /// shares a height with them, so the way into the page (the direction it lies from the tabs) has no
+        /// direction. Pointer: the pill's item. Context: `state`, `slot`, the `rects` `tab` and `page`.
+        E1501 = (Error, "HUD-E1501", "tab-page-overlap");
+        /// The artifact violates the bounded canonical ZIP profile.
+        E1601 = (Error, "HUD-E1601", "bundle-archive");
+        /// A bundle member is missing, duplicated, undeclared or unused.
+        E1602 = (Error, "HUD-E1602", "bundle-inventory");
+        /// The exact artifact differs from the digest that was confirmed or published.
+        E1603 = (Error, "HUD-E1603", "bundle-digest");
         /// I10: app text fits but within `CI_TEXT_SKEW` of its room (a warning locally, an error in registry
         /// CI; 0 until PR12 measures it). Pointer: as `E0601`. Context: as `E0601`.
         W0602 = (Warning, "HUD-W0602", "text-fit-margin");
@@ -519,7 +551,7 @@ mod freeze_tests {
 
     #[test]
     fn the_code_table_is_unique_and_well_formed() {
-        assert_eq!(codes::ALL.len(), 52, "38 parse and check codes, 14 lint codes");
+        assert_eq!(codes::ALL.len(), 59, "43 package/parse/check codes, 16 lint codes");
         let ids: HashSet<_> = codes::ALL.iter().map(|c| c.id).collect();
         let rules: HashSet<_> = codes::ALL.iter().map(|c| c.rule).collect();
         assert_eq!(ids.len(), codes::ALL.len(), "a code id is never reused");
@@ -540,7 +572,7 @@ mod freeze_tests {
         }
     }
 
-    /// The lint's codes (`lint`'s families: `06xx`, `10xx` to `13xx`): the ones a check needs a compiled
+    /// The lint's codes (`lint`'s families: `06xx`, `10xx` to `15xx`): the ones a check needs a compiled
     /// package for. Their rows are in `lint_tests` (an invalid case each), not in the parser's corpus.
     #[test]
     fn the_lint_codes_are_registered_with_their_rules_and_severities() {
@@ -559,8 +591,10 @@ mod freeze_tests {
             (codes::E1301, "HUD-E1301", "menu-opener", Severity::Error),
             (codes::E1302, "HUD-E1302", "menu-safe", Severity::Error),
             (codes::E1303, "HUD-E1303", "menu-side", Severity::Error),
+            (codes::E1401, "HUD-E1401", "cost-ceiling", Severity::Error),
+            (codes::E1501, "HUD-E1501", "tab-page-overlap", Severity::Error),
         ];
-        assert_eq!(lint.len(), 14);
+        assert_eq!(lint.len(), 16);
         for (code, id, rule, severity) in lint {
             assert_eq!((code.id, code.rule, code.severity), (id, rule, severity));
             assert!(codes::ALL.contains(&code), "{id} is in ALL");

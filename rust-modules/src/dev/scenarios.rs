@@ -31,6 +31,10 @@
 //! [`rec_trigger`] / [`recplay_trigger`] below, for the same reason every other read in this crate
 //! goes through one door. The DIAG list itself stays in `dev.rs`.
 
+//! Metadata M4 is an intentional later exception to the historical PURE MOVE above: its source
+//! trigger is captured at Detail execution rather than first draw; its extracted stand-in host
+//! preserves the full TLS origin, resolve pin and connection facts during fallback registration.
+
 use crate::app::App;
 use crate::app::run::Frame;
 use plx_screens::registry::AppArg;
@@ -38,6 +42,9 @@ use plx_screens::registry::HomeCmd;
 use plx_machine::machine::{Key, Tick};
 use std::os::raw::c_int;
 
+mod metadata;
+#[allow(unused_imports)]
+pub(crate) use metadata::{metadata_alt_stand_in, metadata_source, metadata_source_scripted, with_metadata_source};
 pub(crate) mod bench;
 pub(crate) mod screenshot;
 #[cfg(feature = "devtriggers")]
@@ -114,6 +121,8 @@ pub(crate) struct Scenarios {
     /// `/tmp/plxnative-acct`'s value, once read (see `acct_arm`).
     pub(crate) acct_rest: Option<Option<u32>>,
     pub(crate) auto_tried: bool,
+    /// `/tmp/plxnative-playurl`, once the `autoplay` arm has asked (see `playurl_latched`).
+    pub(crate) playurl_armed: Option<bool>,
     pub(crate) replay_left: u32,
     pub(crate) grid_tried: bool,
     pub(crate) settings_tried: bool,
@@ -166,7 +175,7 @@ pub(crate) struct Scenarios {
     pub(crate) hold_bench: Option<bench::PressBench>,
     /// The boot-time trigger flags the loop consults every frame after.
     pub(crate) dev: DevFlags,
-    /// The screenshot pipeline's arms (`plxnative-libtype`, `-libgrid`, `-libshelf`, `-libmenu`, `-clockstop`) — see [`screenshot`].
+    /// The screenshot pipeline's arms (`plxnative-libtype`, `-libgrid`, `-libshelf`, `-libmenu`, `-clockstop`) and the debt `-autopause` owes the settled capture — see [`screenshot`].
     pub(crate) shots: screenshot::ScreenshotArms,
 }
 
@@ -303,14 +312,13 @@ pub(crate) fn arm_cardsplit() {
     if plx_base::devtrig::flag("nocardsplit") {
         plx_gfx::overdraw::set_card_split(false);
     }
-}
-
-/// `/tmp/plxnative-heroground` — the one-pass hero ground A/B.
-pub(crate) fn arm_heroground() {
-    if plx_base::devtrig::flag("heroground") {
-        plx_ui::widgets::set_hero_ground(true);
-        #[cfg(feature = "devtriggers")]
-        plx_base::eventlog::log("hero: one-pass ground ENABLED by /tmp/plxnative-heroground");
+    // `/tmp/plxnative-nopreviewcache` draws the Under posters preview live every frame (as before
+    // `gfx::region_paint`); `/tmp/plxnative-previewsnap` puts the cached quad on whole pixels.
+    if plx_base::devtrig::flag("nopreviewcache") {
+        plx_gfx::overdraw::set_region_cache(false);
+    }
+    if plx_base::devtrig::flag("previewsnap") {
+        plx_gfx::overdraw::set_region_snap(true);
     }
 }
 
@@ -1122,14 +1130,98 @@ mod script_schedule_tests {
 /// here at the exact points the arms always called it.
 use crate::app::run::pin_headless_hud;
 
+/// Whether the `autoplay`/`playurl` arm may take its one shot this frame.
+///
+/// `autoplay`/`playidx` choose a catalog item, so they need a page that has a catalog: never the
+/// player (already playing), and never the sign-in or picker pages. `playurl` chooses no item and
+/// needs no session ("no home grid to press OK on", `docs/agent-reference.md`), so it may also fire
+/// from those two pages: a boot with no stored session parks on the QR sign-in, and that is exactly
+/// the boot the pipeline test tier runs. The caller spends `auto_tried` only when this answers true,
+/// so on those pages without `playurl` the shot is still unspent for the Home the sign-in leads to.
+///
+/// `playurl` is asked LAST and only on those two pages, because answering it is a `stat` and this
+/// runs every frame of a screen that may sit open for as long as nobody signs in.
+fn autoplay_arm_due(route: &AppArg, auto_tried: bool, elapsed_ms: u32, playurl: impl FnOnce() -> bool) -> bool {
+    if auto_tried || elapsed_ms <= 2000 {
+        return false;
+    }
+    match route {
+        AppArg::Player => false,
+        AppArg::Login | AppArg::Profiles => playurl(),
+        _ => true,
+    }
+}
+
+/// `/tmp/plxnative-playurl` as the `autoplay` arm sees it: read once, then held (see [`latched`]).
+/// Armed before boot like every boot trigger, and `tests/run.py` clears the `/tmp` triggers between
+/// cases, so a later read could answer differently mid-run.
+fn playurl_latched(slot: &mut Option<bool>) -> bool {
+    latched(slot, || Some(plx_base::devtrig::flag("playurl"))) == Some(true)
+}
+
+#[cfg(test)]
+mod autoplay_arm_due_tests {
+    use super::autoplay_arm_due;
+    use plx_screens::registry::AppArg;
+
+    const PAST_DELAY: u32 = 2001;
+
+    #[test]
+    fn playurl_fires_from_the_sign_in_and_picker_routes() {
+        for route in [AppArg::Login, AppArg::Profiles] {
+            assert!(autoplay_arm_due(&route, false, PAST_DELAY, || true),
+                "a boot with no session parks on the sign-in page, which has no home grid for `playurl` to need");
+        }
+    }
+
+    #[test]
+    fn a_catalog_trigger_still_waits_for_a_page_with_a_catalog() {
+        for route in [AppArg::Login, AppArg::Profiles] {
+            assert!(!autoplay_arm_due(&route, false, PAST_DELAY, || false),
+                "autoplay/playidx pick a catalog item, so they must not fire (or spend `auto_tried`) here");
+        }
+    }
+
+    #[test]
+    fn home_fires_without_asking_for_playurl() {
+        let mut reads = 0;
+        assert!(autoplay_arm_due(&AppArg::Home, false, PAST_DELAY, || { reads += 1; false }));
+        assert_eq!(reads, 0, "Home needs no `playurl` answer to be due");
+    }
+
+    #[test]
+    fn the_player_is_never_due_even_for_playurl() {
+        assert!(!autoplay_arm_due(&AppArg::Player, false, PAST_DELAY, || true));
+    }
+
+    #[test]
+    fn the_boot_delay_and_the_one_shot_hold_on_every_route() {
+        for route in [AppArg::Home, AppArg::Login, AppArg::Profiles] {
+            assert!(!autoplay_arm_due(&route, false, 2000, || true), "fired at the delay, not after it");
+            assert!(!autoplay_arm_due(&route, true, PAST_DELAY, || true), "fired a second time");
+        }
+    }
+
+    #[test]
+    fn playurl_is_asked_last_and_only_when_it_decides() {
+        let reads = std::cell::Cell::new(0);
+        let ask = || { reads.set(reads.get() + 1); true };
+        assert!(!autoplay_arm_due(&AppArg::Login, true, PAST_DELAY, ask));
+        assert!(!autoplay_arm_due(&AppArg::Login, false, 2000, ask));
+        assert_eq!(reads.get(), 0, "a stat per frame on the sign-in page while no trigger is armed");
+        assert!(autoplay_arm_due(&AppArg::Login, false, PAST_DELAY, ask));
+        assert_eq!(reads.get(), 1);
+    }
+}
+
 fn autoplay_arm(app: &mut App, fr: &mut Frame) {
     use plx_screens::player::input::HUD_HEADLESS_MS;
-    if !app.scenarios.auto_tried
-        && !matches!(app.route(), AppArg::Player | AppArg::Login | AppArg::Profiles)
-        && fr.now.wrapping_sub(app.t0) > 2000
-    {
+    let route = app.route();
+    let (auto_tried, elapsed) = (app.scenarios.auto_tried, fr.now.wrapping_sub(app.t0));
+    let armed = &mut app.scenarios.playurl_armed;
+    if autoplay_arm_due(&route, auto_tried, elapsed, || playurl_latched(armed)) {
         app.scenarios.auto_tried = true;
-        let playurl = plx_base::devtrig::flag("playurl");
+        let playurl = playurl_latched(&mut app.scenarios.playurl_armed);
         if plx_base::devtrig::flag("autoplay") || playurl {
             let requested = if playurl || plx_base::devtrig::flag("h265") {
                 plx_media::route::clear_url(&mut app.player.session);
@@ -1225,35 +1317,55 @@ fn grid_library_search_heroidx_arm(app: &mut App, _fr: &mut Frame) {
     }
 }
 
+/// The page a `plxnative-settings=<target>` boot target names, or `None` for a target this build does not know.
+/// `tests/manifest.json`'s `settings-*` fps scenes select on the heartbeat word of the page this returns, and
+/// `surface_navigation_tests` pins each of those words.
+pub(crate) fn settings_boot_page(target: &str) -> Option<plx_screens::family::SettingsPage> {
+    use plx_screens::family::{PickerKind, PosterKind, SettingsPage};
+    Some(match target {
+        "" | "root" => SettingsPage::Root,
+        "home" => SettingsPage::Favourites,
+        "privacy" => SettingsPage::Privacy,
+        "legal" => SettingsPage::Legal,
+        "language" => SettingsPage::Language,
+        "contribute" => SettingsPage::Contribute,
+        "playback" => SettingsPage::Playback,
+        // root → Playback → the Quality picker (`SettingsPage::boot_trail`; BACK dismisses the surface, see there).
+        "picker-quality" => SettingsPage::Picker(PickerKind::Quality),
+        "picker-next-episode" => SettingsPage::Picker(PickerKind::NextEpisode),
+        "picker-deck-press" => SettingsPage::Picker(PickerKind::DeckPress),
+        "picker-hdr-overlay" => SettingsPage::Picker(PickerKind::HdrOverlay),
+        // root → the Interface resolution picker
+        "picker-resolution" => SettingsPage::Picker(PickerKind::UiResolution),
+        "picker-instant-dpad-seeking" => SettingsPage::Picker(PickerKind::InstantDpadSeeking),
+        "picker-dolby-vision" => SettingsPage::Picker(PickerKind::DolbyVision),
+        "picker-uri-engine" => SettingsPage::Picker(PickerKind::UriEngine),
+        "picker-skip-interval" => SettingsPage::Picker(PickerKind::SkipInterval),
+        // root → Playback → the Player HUD page (`SettingsPage::boot_trail`; BACK dismisses the surface, see there)
+        "player-hud" => SettingsPage::PlayerHud,
+        "audio" => SettingsPage::AudioSubtitles,
+        "diagnostics" => SettingsPage::Diagnostics,
+        // Prints `overlay=legal`, the Legal index's word (a `DocumentPage` answers `word::LEGAL`), so no fps scene
+        // selects on it.
+        "about" => SettingsPage::About,
+        "under-posters" => SettingsPage::UnderPosters,
+        // root → Under posters → the details picker of one kind (`SettingsPage::boot_trail`)
+        "under-posters-movie" => SettingsPage::UnderPostersDetails(PosterKind::Movie),
+        "under-posters-show" => SettingsPage::UnderPostersDetails(PosterKind::Show),
+        _ => return None,
+    })
+}
+
 fn settings_boot_arm(app: &mut App, fr: &mut Frame) {
     if !app.scenarios.settings_tried && fr.now.wrapping_sub(app.t0) > 800 {
         if matches!(app.route(), AppArg::Home) {
             app.scenarios.settings_tried = true;
-            let page = match app.scenarios.dev.settings_boot.as_deref().map(str::trim).unwrap_or("root") {
-                "" | "root" => plx_screens::family::SettingsPage::Root,
-                "home" => plx_screens::family::SettingsPage::Favourites,
-                "privacy" => plx_screens::family::SettingsPage::Privacy,
-                "legal" => plx_screens::family::SettingsPage::Legal,
-                "language" => plx_screens::family::SettingsPage::Language,
-                "contribute" => plx_screens::family::SettingsPage::Contribute,
-                "playback" => plx_screens::family::SettingsPage::Playback,
-                // root → Playback → the Quality picker (`SettingsPage::boot_trail`), so BACK works.
-                "picker-quality" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::Quality),
-                "picker-next-episode" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::NextEpisode),
-                "picker-deck-press" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::DeckPress),
-                "picker-hdr-overlay" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::HdrOverlay),
-                // root → the Interface resolution picker
-                "picker-resolution" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::UiResolution),
-                "picker-instant-dpad-seeking" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::InstantDpadSeeking),
-                "picker-dolby-vision" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::DolbyVision),
-                "picker-skip-interval" => plx_screens::family::SettingsPage::Picker(plx_screens::family::PickerKind::SkipInterval),
-                "audio" => plx_screens::family::SettingsPage::AudioSubtitles,
-                _other => {
-                    #[cfg(feature = "devtriggers")]
-                    plx_base::eventlog::log(&format!("BADTRIGGER settings-boot target {_other:?} unknown; opened root instead"));
-                    plx_screens::family::SettingsPage::Root
-                }
-            };
+            let target = app.scenarios.dev.settings_boot.as_deref().map(str::trim).unwrap_or("root");
+            let page = settings_boot_page(target).unwrap_or_else(|| {
+                #[cfg(feature = "devtriggers")]
+                plx_base::eventlog::log(&format!("BADTRIGGER settings-boot target {target:?} unknown; opened root instead"));
+                plx_screens::family::SettingsPage::Root
+            });
             crate::app::bridge::open_settings_at(&mut app.pages, page);
         } else if fr.now.wrapping_sub(app.t0) > 12_000 {
             app.scenarios.settings_tried = true;
@@ -1403,7 +1515,7 @@ fn collection_arm(app: &mut App, fr: &mut Frame) -> bool {
     true
 }
 
-/// `/tmp/plxnative-hud=<path>` — draw the package at that path instead of classic. Read ONCE, on the first
+/// `/tmp/plxnative-hud=<path>` — draw the package at that path instead of the chosen HUD (classic unless a package was picked). Read ONCE, on the first
 /// player frame (`run::refresh_hud`); the file is read here, the bytes are compiled by the owner, and a
 /// file that does not read or compile is remembered ([`DevPackage`]), so it is neither re-read nor
 /// recompiled every frame. Without the `devtriggers` feature the trigger reads as absent.
@@ -1411,7 +1523,7 @@ pub(crate) fn hud_trigger() -> plx_appkit::player_hud::loaded::DevHud {
     use plx_appkit::player_hud::loaded::{dev_package_path, DevHud, DevPackage};
     let Some(value) = plx_base::devtrig::read("hud") else { return DevHud::Off };
     let Some(path) = dev_package_path(&value) else { return DevHud::Off };
-    let bytes = std::fs::read(path).map_err(|e| e.to_string());
+    let bytes = crate::app::hud_source::read_artifact(std::path::Path::new(path)).map_err(|e| e.to_string());
     #[cfg(feature = "devtriggers")]
     plx_base::eventlog::log(&format!("plxnative-hud: path={path} read={}", bytes.as_ref().map_or_else(|e| e.clone(), |b| format!("{} bytes", b.len()))));
     DevHud::Package(DevPackage::new(path.to_owned(), bytes))
@@ -1509,7 +1621,7 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
     }
     #[cfg(feature = "devtriggers")]
     plx_base::eventlog::log(&format!("plxnative-play: rk={rk} server={} start", sid.raw()));
-    if plx_media::route::request_play(&mut app.player.session, app.bridge.metadata_mut(), crate::app::playback::start_caps(), sid, &rk, &part, &vc, &ac, &title, "", None) {
+    if plx_media::route::request_play(&mut app.player.session, app.bridge.metadata_mut(), crate::app::playback::start_caps(), sid, &rk, &part, &vc, &ac, &title, "", None, "") {
         let resume = plx_data::metadata::resume_ns(resume_ms, dur_ms);
         crate::app::playback::start_playback(&mut app.player.session,
             &mut app.adapters.player,
@@ -1526,7 +1638,8 @@ fn play_await_tick(app: &mut App, fr: &mut Frame) {
 fn autoseek_arm(app: &mut App, fr: &mut Frame) {
     if !app.scenarios.seek_tried
         && matches!(app.route(), AppArg::Player)
-        && crate::app::playback::dur() > 0
+        && crate::app::playback::dur(&app.player.session).is_some_and(|dur| dur > 0)
+        && crate::app::playback::playpos(&app.player.session).is_some()
         && fr.now.wrapping_sub(app.t0) > 12000
     {
         app.scenarios.seek_tried = true;
@@ -1547,7 +1660,8 @@ fn autoseek_arm(app: &mut App, fr: &mut Frame) {
             if steps.is_empty() {
                 steps.push("140".to_string());
             }
-            app.scenarios.seek_script_last = plx_media::player::playpos_ns();
+            app.scenarios.seek_script_last = crate::app::playback::playpos(&app.player.session)
+                .expect("the autoseek arm required an observed position");
             app.scenarios.seek_script_at = fr.now.wrapping_sub(app.scenarios.seek_gap_ms).wrapping_add(first_delay_ms);
             app.scenarios.seek_script = steps;
         }
@@ -1567,7 +1681,8 @@ fn autoseek_arm(app: &mut App, fr: &mut Frame) {
         }.max(0);
         app.scenarios.seek_script_last = t;
         plx_base::eventlog::log(&format!("autoseek: step → {}s ({} left)", t / 1_000_000_000, app.scenarios.seek_script.len()));
-        crate::app::playback::request_seek(t);
+        crate::app::playback::request_seek(&mut app.player.session,
+            &mut app.adapters.player, t);
     }
 }
 
@@ -1575,7 +1690,7 @@ fn qualityswitch_arm(app: &mut App, fr: &mut Frame) {
     if !app.scenarios.quality_tried {
         const QUALITY_SWITCH_OBSERVE_MS: u32 = 12_000;
         let playing = matches!(app.route(), AppArg::Player)
-            && crate::app::playback::dur() > 0
+            && crate::app::playback::dur(&app.player.session).is_some_and(|dur| dur > 0)
             && plx_media::player::is_playing(&app.player.session);
         if !playing {
             app.scenarios.quality_playing_since = None;
@@ -1611,33 +1726,42 @@ fn autopause_arm(app: &mut App, fr: &mut Frame) {
         }
     }
     if let Some((pause_at, hold_ms, at_ms)) = app.scenarios.pause_script {
+        #[cfg(all(feature = "hostsim", not(feature = "play-feed")))]
+        if at_ms.is_some() {
+            plx_base::eventlog::log("autopause: exact at= unavailable without Feed simulator clock");
+            app.scenarios.pause_script = None;
+            return;
+        }
         // In the simulator the clock sink is also told to stop on `at` exactly, so the pause
         // (accepted a little after the gate opens) freezes that position rather than wherever
-        // scheduling had got to: the same frame and clock every run (`ffi_host.rs::stop_clock_at`).
+        // scheduling had got to: the same frame and clock every run (`HostSink::stop_clock_at`).
         // Re-armed every frame until accepted: a Load in between rebases the fed timeline, and
         // the stop is kept in movie time, so re-arming is idempotent.
-        #[cfg(feature = "hostsim")]
+        #[cfg(all(feature = "hostsim", feature = "play-feed"))]
         if let Some(ms) = at_ms {
-            plx_media::player::stop_sim_clock_at(Some(i64::from(ms) * 1_000_000));
+            crate::app::adapters::hostsim::stop_sim_clock_at(Some(i64::from(ms) * 1_000_000));
         }
-        let reached = at_ms.is_none_or(|ms| crate::app::playback::playpos() >= i64::from(ms) * 1_000_000);
+        let reached = at_ms.is_none_or(|ms| crate::app::playback::playpos(&app.player.session)
+            .is_some_and(|pos| pos >= i64::from(ms) * 1_000_000));
         if matches!(app.route(), AppArg::Player) && script_step_due(fr.now, pause_at, 0) && reached {
-            if crate::app::lifecycle::set_transport_paused(&mut app.adapters.player, true) {
+            if crate::app::lifecycle::set_transport_paused(&mut app.player.session,
+                &mut app.adapters.player, true) {
                 plx_base::eventlog::log(&format!(
                     "autopause: Pause accepted hold={}ms",
                     hold_ms.map_or_else(|| "forever".to_string(), |ms| ms.to_string()),
                 ));
                 app.scenarios.pause_script = None;
                 app.scenarios.pause_resume_at = hold_ms.map(|hold| fr.now.wrapping_add(hold));
-                #[cfg(feature = "hostsim")]
-                plx_media::player::stop_sim_clock_at(None);
+                #[cfg(all(feature = "hostsim", feature = "play-feed"))]
+                crate::app::adapters::hostsim::stop_sim_clock_at(None);
                 pin_headless_hud(app, fr.now, None);
             }
         }
     }
     if let Some(resume_at) = app.scenarios.pause_resume_at {
         if matches!(app.route(), AppArg::Player) && script_step_due(fr.now, resume_at, 0) {
-            if crate::app::lifecycle::set_transport_paused(&mut app.adapters.player, false) {
+            if crate::app::lifecycle::set_transport_paused(&mut app.player.session,
+                &mut app.adapters.player, false) {
                 plx_base::eventlog::log("autopause: Resume accepted");
                 app.scenarios.pause_resume_at = None;
             }
@@ -1661,11 +1785,11 @@ fn menu_arm(app: &mut App, fr: &mut Frame) {
             pin_headless_hud(app, fr.now, None);
         }
         if plx_base::devtrig::flag("info") {
-            crate::app::bridge::open_player_overlay(&mut app.player.session, app.bridge.metadata_view(), &mut app.pages, plx_screens::player::overlay::OverlayKind::Info);
+            crate::app::bridge::toggle_player_section(&mut app.pages, plx_appkit::player_hud::command::Section::Info);
             pin_headless_hud(app, fr.now, Some(0));
         }
         if plx_base::devtrig::flag("chapters") {
-            crate::app::bridge::open_player_overlay(&mut app.player.session, app.bridge.metadata_view(), &mut app.pages, plx_screens::player::overlay::OverlayKind::Chapters);
+            crate::app::bridge::toggle_player_section(&mut app.pages, plx_appkit::player_hud::command::Section::Chapters);
             pin_headless_hud(app, fr.now, Some(1));
         }
     }
@@ -1703,12 +1827,14 @@ fn menupick_arm(app: &mut App, fr: &mut Frame) {
         match crate::app::bridge::player_overlay_mut(&mut app.pages) {
             Some(surface) => match surface.resolve_menupick_track(&target) {
                 Some(i) => match surface.pick_sub_track(meta, i) {
-                    Some(commit) => crate::app::playback::commit_track(&mut app.player.session, commit),
+                    Some(commit) => crate::app::playback::commit_track(&mut app.player.session,
+                        &mut app.adapters.player, app.bridge.metadata_mut(), commit),
                     None => plx_base::eventlog::log(&format!("menupick: track {i} gave no commit")),
                 },
                 None => match surface.resolve_menupick_row(&target) {
                     Some(row) => match surface.pick_track_row(meta, row) {
-                        Some(commit) => crate::app::playback::commit_track(&mut app.player.session, commit),
+                        Some(commit) => crate::app::playback::commit_track(&mut app.player.session,
+                            &mut app.adapters.player, app.bridge.metadata_mut(), commit),
                         // The menu's own on_ok treats picking the already-active row as a no-op: no
                         // commit, no route transition line. Without this, a manifest case whose row
                         // no longer differs from the start pick (e.g. #210's file-default rule) fails
@@ -2000,6 +2126,8 @@ fn subtiming_arm(app: &mut App, fr: &mut Frame) {
     app.scenarios.subtiming.pending = Some(SubtimingPending { sid: stream_id, armed_at: fr.now });
     crate::app::playback::commit_track(
         &mut app.player.session,
+        &mut app.adapters.player,
+        app.bridge.metadata_mut(),
         plx_appkit::track_menu::TrackCommit::Subtitle {
             render_ordinal,
             stream_id,
@@ -2114,7 +2242,8 @@ fn marker_arm(app: &mut App, _fr: &mut Frame) {
                     if let Some(m) = markers.iter().find(|m| m.kind == want) {
                         let t = (m.start_ms - 5_000).max(0) * 1_000_000;
                         plx_base::eventlog::log(&format!("marker trigger: seek to {}s (5s before {:?})", t / 1_000_000_000, want));
-                        crate::app::playback::request_seek(t);
+                        crate::app::playback::request_seek(&mut app.player.session,
+                            &mut app.adapters.player, t);
                     } else {
                         plx_base::eventlog::log(&format!("marker trigger: item has no {want:?} marker"));
                     }
@@ -2190,6 +2319,9 @@ pub(crate) unsafe fn each_frame(app: &mut App, fr: &mut Frame) -> bool {
     screenshot::libshelf_arm(app, fr);
     screenshot::libmenu_arm(app, fr);
     screenshot::clockstop_arm(app, fr);
+    // What `autopause` still owes the settled capture (`screenshot::PauseDebt`).
+    #[cfg(feature = "hostsim")]
+    screenshot::autopause_debt(app, fr);
     if !detail_arm(app, fr) {
         return false;
     }
@@ -3060,3 +3192,14 @@ pub(crate) fn app_init_value() -> Option<Result<serde_json::Value, &'static str>
 // layer — `auth`, `telemetry`, the login screen — and only read trigger files, so their reads
 // moved down beside them (`auth::scripted`, `telemetry::consent::state_override`,
 // `screens::login::harness_driven`) instead of being reached up into from here.
+
+/// Registry calibration uses the initialized television measurer once, before the frame loop.
+#[cfg(feature = "devtriggers")]
+pub(crate) fn arm_hud_text_metrics() {
+    if !plx_base::devtrig::flag("hud-text-metrics") { return; }
+    let path = plx_base::devtrig::path("hud-text-metrics.json");
+    match crate::hud_tools::dump_metrics(&path) {
+        Ok(count) => plx_base::eventlog::log(&format!("hud-text-metrics: wrote {count} samples")),
+        Err(reason) => plx_base::eventlog::log(&format!("hud-text-metrics: FAILED {reason}")),
+    }
+}

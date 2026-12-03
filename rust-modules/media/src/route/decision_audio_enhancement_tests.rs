@@ -426,7 +426,7 @@ fn cleanup(ps: &mut PlaybackSession) {
     reset_session(ps);
     install_active_encoder("");
     reset_player_control_for_test(ps);
-    crate::player::reset_audio_track();
+    crate::player::reset_audio_track(ps);
     crate::player::reset_subtitle();
 }
 
@@ -1168,7 +1168,7 @@ fn capable_pick_while_enhanced_then_off_releases_to_new_track() {
     assert_eq!(tail, ClaimTail::Original(AutoOriginalReload::Direct));
     assert_eq!(ps.cur_audio, Some(a3()));
     assert_eq!(ps.stream_acodec, "ac3");
-    assert_eq!(desired_audio_idx(), 3, "the direct branch feeds the NEW track");
+    assert_eq!(desired_audio_idx(&ps), 3, "the direct branch feeds the NEW track");
     live.finish();
     cleanup(&mut ps);
 }
@@ -1241,7 +1241,7 @@ fn pending_release_plus_audio_pick_uses_new_track() {
     confirm_original_recovery(&mut ps);
     assert_eq!(ps.cur_audio, Some(a3()));
     assert!(pending_user_route_intent(UserRouteIntent::NativeAudioReload));
-    assert_eq!(desired_audio_idx(), 3);
+    assert_eq!(desired_audio_idx(&ps), 3);
     assert_eq!(ps.stream_acodec, "ac3");
     live.finish();
     cleanup(&mut ps);
@@ -1505,7 +1505,7 @@ fn fork_a_direct_playable_pick_on_the_plain_remux_releases_to_the_file() {
     assert_eq!(tail, ClaimTail::Original(AutoOriginalReload::Direct));
     assert_eq!(ps.cur_audio, Some(a1()));
     assert_eq!(ps.stream_acodec, "ac3");
-    assert_eq!(desired_audio_idx(), 1, "the direct play feeds the picked track");
+    assert_eq!(desired_audio_idx(&ps), 1, "the direct play feeds the picked track");
     let requests = live.finish();
     assert!(decisions(&requests).is_empty(), "no remux was asked for: {requests:?}");
     cleanup(&mut ps);
@@ -1664,54 +1664,6 @@ fn fork_an_embedded_subtitle_pick_on_the_remux_releases_to_the_file() {
     let requests = live.finish();
     assert!(decisions(&requests).is_empty(), "no burn was asked for: {requests:?}");
     cleanup(&mut ps);
-}
-
-/// FORK (RichiL10) `sub_reseek`: an Off -> image pick on the remux never re-reads from the playhead:
-/// the server's stream is not the app's to re-read (here the pick releases to the file, whose
-/// fresh demux starts with the subtitle on).
-#[test]
-fn fork_an_image_pick_on_the_remux_does_not_reread() {
-    let mut ps = PlaybackSession::IDLE;
-    let _g = fresh_registry(&mut ps);
-    let live = Live::start(EnhMode::Honor("ac3"));
-    install(&mut ps, &live, Delivery::Remux(NONE), a1(), Some(candidate(true, a1(), None)), 0);
-    make_4k_dv_source(&mut ps);
-    let arranged = crate::player::sub_reseek_tests::Arranged::playing(736_000_000_000, 12_000_000_000, 0b100);
-    plx_base::forkknobs::with_conf_for_test(None, || commit_subtitle_selection(&mut ps, 2, 77, true));
-    assert_eq!(arranged.seeks(), 0, "a remux pick asks for no seek");
-    drop(arranged);
-    let _ = live.finish();
-    cleanup(&mut ps);
-}
-
-/// FORK (RichiL10) `sub_reseek`: in direct play the viewer's commit drives the re-read: Off ->
-/// image re-reads once from the playhead; Off -> text, a sidecar and Off itself do not.
-#[test]
-fn fork_a_direct_play_off_to_image_pick_rereads_once() {
-    let mut ps = PlaybackSession::IDLE;
-    let _g = fresh_registry(&mut ps);
-    apply_plan(
-        &mut ps,
-        Plan { url: "http://fixture.invalid/reseek.mkv".into(), ..Default::default() },
-        "rk-reseek",
-    );
-    assert!(!is_transcoding(&ps), "fixture: direct play");
-    let arranged = crate::player::sub_reseek_tests::Arranged::playing(736_000_000_000, 12_000_000_000, 0b110);
-    plx_base::forkknobs::with_conf_for_test(None, || {
-        commit_subtitle_selection(&mut ps, 0, 76, true);
-        assert_eq!(arranged.seeks(), 0, "Off -> text: text is decoded while Off");
-        commit_subtitle_selection(&mut ps, -1, 0, false);
-        commit_subtitle_selection(&mut ps, -1, 55, true);
-        assert_eq!(arranged.seeks(), 0, "a sidecar is not demuxed");
-        commit_subtitle_selection(&mut ps, -1, 0, false);
-        commit_subtitle_selection(&mut ps, 1, 77, true);
-        assert_eq!(arranged.seeks(), 1, "Off -> image re-reads");
-        assert_eq!(crate::player::seek_pending(), 736_000_000_000, "from the playhead");
-        commit_subtitle_selection(&mut ps, 2, 78, true);
-        assert_eq!(arranged.seeks(), 1, "image -> image while on: no second re-read");
-    });
-    drop(arranged);
-    reset_session(&mut ps);
 }
 
 /// FORK (RichiL10) D2 fallback: a release refused at claim time leaves the in-place pick standing,
@@ -2242,7 +2194,7 @@ fn rejected_remux_with_displaced_audio_runs_native_in_claim() {
     let revision = desired_contract_revision();
     assert!(action.displaced_pick);
     assert_eq!(tail, ClaimTail::NativeAudio);
-    assert_eq!(desired_audio_idx(), 3);
+    assert_eq!(desired_audio_idx(&ps), 3);
     assert_eq!(ps.stream_acodec, "ac3");
     assert!(matches!(phase(), ControlPhase::Applying(_)), "the PMS half never settles a reload tail");
     assert_eq!(desired_contract_revision(), revision, "no user-contract advance mid-claim");
@@ -2316,7 +2268,7 @@ fn not_involved_with_displaced_pick_native_switch_no_decision() {
     let (action, tail) = claim(&mut ps);
     assert!(action.displaced_pick);
     assert_eq!(tail, ClaimTail::NativeAudio);
-    assert_eq!(desired_audio_idx(), 2);
+    assert_eq!(desired_audio_idx(&ps), 2);
     assert_eq!(ps.stream_acodec, "eac3");
     let requests = live.finish();
     assert!(decisions(&requests).is_empty(), "{requests:?}");
@@ -2335,7 +2287,7 @@ fn not_involved_latest_pick_wins_native_a3() {
     toggle(&mut ps, NONE);
     let (_, tail) = claim(&mut ps);
     assert_eq!(tail, ClaimTail::NativeAudio);
-    assert_eq!(desired_audio_idx(), 3);
+    assert_eq!(desired_audio_idx(&ps), 3);
     assert_eq!(ps.stream_acodec, "ac3", "A3's payload codec");
     live.finish();
     cleanup(&mut ps);
@@ -2390,7 +2342,7 @@ fn request_play_clears_displaced_pick() {
     let _g = fresh_registry(&mut ps);
     queue_user_route_intent(&ps, UserRouteIntent::Retranscode, true);
     assert!(PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner()).displaced_pick);
-    assert!(begin_playback_request());
+    assert!(begin_playback_request().is_some());
     assert!(!PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner()).displaced_pick);
     queue_user_route_intent(&ps, UserRouteIntent::Retranscode, true);
     begin_engine_teardown(false);
@@ -2403,11 +2355,13 @@ fn other_arm_with_displaced_pick_stores_index_before_reload() {
     let mut ps = PlaybackSession::IDLE;
     let _g = fresh_registry(&mut ps);
     { let s = &mut ps; s.cur_audio = Some(a3()); s.stream_acodec = "eac3".into(); }
-    crate::player::set_audio_track(1);
-    honour_displaced_pick(&mut ps, false, "NativeAudioReload");
-    assert_eq!(desired_audio_idx(), 1, "no marker, no change");
-    honour_displaced_pick(&mut ps, true, "NativeAudioReload");
-    assert_eq!(desired_audio_idx(), 3);
+    crate::player::set_audio_track(&mut ps, 1);
+    let staged = desired_audio_idx(&ps);
+    honour_displaced_pick(&mut ps, false, staged, "NativeAudioReload");
+    assert_eq!(desired_audio_idx(&ps), 1, "no marker, no change");
+    let staged = desired_audio_idx(&ps);
+    honour_displaced_pick(&mut ps, true, staged, "NativeAudioReload");
+    assert_eq!(desired_audio_idx(&ps), 3);
     assert_eq!(ps.stream_acodec, "ac3");
     cleanup(&mut ps);
 }
@@ -2781,7 +2735,7 @@ fn legacy_primary_rejection_keeps_the_legacy_rejected_label() {
     reset_player_control_for_test(&mut ps);
     reset_session(&mut ps);
     crate::player::restore_audio_enhancements(NONE);
-    crate::player::reset_audio_track();
+    crate::player::reset_audio_track(&mut ps);
     crate::player::reset_subtitle();
 }
 
@@ -3019,7 +2973,7 @@ fn an_engine_failure_during_the_flight_ends_in_error_with_no_spinner() {
 
     // What the pump does on a terminal failure.
     fail_current_engine();
-    crate::player::SHARED.pb_state.store(PlaybackState::Error as u8, std::sync::atomic::Ordering::Relaxed);
+    crate::player::swap_state_for_test(&mut ps, PlaybackState::Error);
 
     assert!(matches!(phase(), ControlPhase::Failed(_)), "the failure was hidden behind Applying: {:?}", phase());
     assert!(!crate::player::claim_hold::active(), "the hold's spinner outlived the failure");
@@ -3043,7 +2997,7 @@ fn an_engine_failure_during_the_flight_ends_in_error_with_no_spinner() {
         wait_until("the failed claim's encoder to be stopped", || any_stop_seen(&log));
     }
 
-    crate::player::SHARED.pb_state.store(PlaybackState::Idle as u8, std::sync::atomic::Ordering::Relaxed);
+    crate::player::restore_state_for_test(&mut ps, PlaybackState::Idle as u8);
     crate::player::claim_hold::clear();
     live.finish();
     cleanup(&mut ps);
@@ -3073,7 +3027,7 @@ fn a_landing_from_a_torn_down_item_never_reaches_the_next_playback() {
     {
         let _frame = plx_base::task::FrameScope::enter();
         begin_engine_teardown(false);
-        assert!(begin_playback_request());
+        assert!(begin_playback_request().is_some());
     }
     assert!(
         RETRANSCODE_CLAIM_SLOT.lock().unwrap_or_else(|e| e.into_inner()).is_none(),
@@ -3089,7 +3043,7 @@ fn a_landing_from_a_torn_down_item_never_reaches_the_next_playback() {
     reset_player_control_for_test(&mut ps);
     reset_session(&mut ps);
     crate::player::restore_audio_enhancements(NONE);
-    crate::player::reset_audio_track();
+    crate::player::reset_audio_track(&mut ps);
     crate::player::reset_subtitle();
 }
 
@@ -3114,6 +3068,7 @@ fn the_stale_arms_of_the_drain_stop_their_encoder_off_the_frame_thread() {
         pending_seek: -1,
         user_target: 0,
         result: RetranscodeClaimResult::Retranscode(AppliedRetranscode {
+            recovery_offer: None,
             qsess: qsess.to_owned(),
             url: String::new(),
             vcodec: "hevc".into(),
@@ -3237,6 +3192,7 @@ fn a_stale_landing_at_drain_time_stops_the_leaked_encoder_instead_of_installing_
         pending_seek: -1,
         user_target: 0,
         result: RetranscodeClaimResult::Retranscode(AppliedRetranscode {
+            recovery_offer: None,
             qsess: "leaked-worker-session".to_string(),
             url: format!(
                 "http://127.0.0.1:{}/video/:/transcode/universal/start.mkv?session=leaked-worker-session",
@@ -4639,6 +4595,7 @@ fn admit_side_reader(ps: &mut PlaybackSession) {
         ctx: String::new(),
         preview: false,
         version: None,
+        show_rk: String::new(),
     });
 }
 
@@ -4726,9 +4683,19 @@ fn side_reader_target_names_the_selected_tracks_ordinal() {
         assert_eq!((t.sid, t.part_kbps), (live.sid, 7_400));
         commit_subtitle_selection(&mut ps, 1, 78, true);
         assert_eq!(side_reader_target(&ps).map(|t| t.ordinal), Some(1));
-        // A sidecar is fetched by the app itself: no reader.
+        // A sidecar is fetched by the app itself: the reader reads no track, it only measures the
+        // clock the sidecar is drawn on (`player::sidecar_clock_ns`)...
         commit_subtitle_selection(&mut ps, -1, 79, true);
-        assert!(side_reader_target(&ps).is_none());
+        let t = side_reader_target(&ps).expect("a sidecar over an admitted remux gets a clock-only reader");
+        assert!(t.clock_only());
+        assert_eq!((t.sid, t.part_kbps), (live.sid, 7_400));
+        // ...and only where an embedded track would be admitted too: off the gate, nothing runs.
+        ps.cur_transport_kbps = 30_001;
+        assert!(side_reader_target(&ps).is_none(), "a Part above the bitrate bound: no reader");
+        ps.cur_transport_kbps = 0;
+        assert!(side_reader_target(&ps).is_none(), "an unmeasured bitrate: no reader");
+        ps.cur_transport_kbps = 7_400;
+        assert!(side_reader_target(&ps).is_some());
         // Refused (failed) reader: the burn is the route, no reader.
         commit_subtitle_selection(&mut ps, 4, 77, true);
         ps.side_subs_refused = true;
@@ -4736,6 +4703,184 @@ fn side_reader_target_names_the_selected_tracks_ordinal() {
         live.finish();
         cleanup(&mut ps);
     });
+}
+
+// ---- a sidecar over a remux is drawn on the CONTENT's clock ---------------------------------------
+
+/// A live admitted remux with a sidecar picked: the app draws it, over a remux whose clock the side
+/// reader maps onto the Part's (`plx_play_feed::side_reader`, `ff::subside`).
+fn sidecar_over_admitted_remux(ps: &mut PlaybackSession) -> Live {
+    let live = Live::start(EnhMode::Honor("ac3"));
+    install_truehd_remux(ps, &live);
+    ps.begin_attempt_view(RouteStartAttempt::fixture(),
+        crate::player::attempt_view::Backend::Feed);
+    admit_side_reader(ps);
+    commit_subtitle_selection(ps, -1, 79, true);
+    assert!(ps.cur_sub_sidecar);
+    assert_eq!(subtitle_presenter(ps), SubtitlePresenter::ClientOverRemux);
+    live
+}
+
+/// The engine's state `reload_transcode_start` leaves for a remux asked to start at `requested_ns`
+/// whose first frame (stream time `first_pts_ns`) is shown at once: `disp_base` is the REQUESTED
+/// offset, and the playhead the position callback stores is `fed - pts_shift + disp_base`. Returns
+/// the playhead of that first frame.
+fn remux_started_at(requested_ns: i64, first_pts_ns: i64) -> i64 {
+    use plx_playback_contract::subtitle::playhead_of;
+    let playhead = playhead_of(first_pts_ns, 0, requested_ns);
+    crate::player::set_clock_for_test(Some(0), requested_ns, playhead);
+    playhead
+}
+
+/// The reader's measurement for such a run, as the feed's sample carries it
+/// (`FeedRaw::side_exact_delta_ns`, which `read_once`'s publish fills).
+fn measured(ps: &mut PlaybackSession, part_kf_ns: i64, first_pts_ns: i64, requested_ns: i64) -> i64 {
+    let delta = plx_playback_contract::subtitle::delta_exact(part_kf_ns, first_pts_ns, 0, requested_ns);
+    sample_exact_delta(ps, Some(delta));
+    delta
+}
+
+/// The feed's sample with the reader's exact delta `delta`.
+fn sample_exact_delta(ps: &mut PlaybackSession, delta: Option<i64>) {
+    ps.step_readout(crate::player::readout::ReadoutEvent::FactsIngested(
+        plx_playback_contract::feed::FeedRaw { side_exact_delta_ns: delta, ..Default::default() }));
+}
+
+/// What the route asked of the side reader since the last call, as the pump takes it:
+/// `Some(Some(ordinal))` = draw this track, `Some(None)` = stop it, `None` = nothing asked.
+fn take_side_reader_want(ps: &mut PlaybackSession) -> Option<Option<i32>> {
+    let want = ps.readout().side_reader_want().map(|want| want.as_ref().map(|spec| spec.ordinal));
+    if want.is_some() {
+        ps.step_readout(crate::player::readout::ReadoutEvent::SideReaderWantTaken);
+    }
+    want
+}
+
+fn clear_remux_run(ps: &mut PlaybackSession) {
+    sample_exact_delta(ps, None);
+    crate::player::set_clock_for_test(None, 0, 0);
+}
+
+/// **The measured case.** With Boost Dialog on, a direct play is a PMS remux that (re)starts on a
+/// Part keyframe EARLIER than or at the requested offset — not always the last one (917 s started
+/// on 914.914 s while 916.916 s existed) — while the app labels that frame with the REQUESTED
+/// offset (`disp_base`), so the playhead runs ahead of the content by `offset + 0.083 s -
+/// keyframe` and an external subtitle (file time) drew early. `(requested, remux started on)`, the
+/// first remux frame at 0.083 s, GOP 2.002 s: the four rows measured on one real file.
+#[test]
+fn sidecar_clock_a_sidecar_over_a_remux_is_drawn_on_the_clock_of_the_content_it_belongs_to() {
+    const FIRST_FRAME: i64 = 83_000_000;
+    let rows: [(i64, i64, i64); 4] = [
+        // requested, Part keyframe the remux started on, the app clock's lead in ms
+        (439_000_000_000, 438_438_000_000, 645),
+        (475_000_000_000, 474_474_000_000, 609),
+        (564_000_000_000, 562_562_000_000, 1_521),
+        (917_000_000_000, 914_914_000_000, 2_169),
+    ];
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let live = sidecar_over_admitted_remux(&mut ps);
+    for (requested, kf, lead_ms) in rows {
+        let playhead = remux_started_at(requested, FIRST_FRAME);
+        assert_eq!(playhead - kf, lead_ms * 1_000_000, "fixture: the app clock leads the content by the measured amount");
+        let delta = measured(&mut ps, kf, FIRST_FRAME, requested);
+        assert_eq!(delta, -lead_ms * 1_000_000);
+        assert_eq!(
+            crate::player::sidecar_clock_ns(&ps, playhead),
+            kf,
+            "the first frame shows the content of the Part keyframe {kf} ns, requested {requested} ns"
+        );
+        // and it keeps that offset while playing
+        assert_eq!(crate::player::sidecar_clock_ns(&ps, playhead + 10_000_000_000), kf + 10_000_000_000);
+        clear_remux_run(&mut ps);
+    }
+    live.finish();
+    cleanup(&mut ps);
+}
+
+/// An EMBEDDED track's cues were moved onto the remux clock by the reader (`-delta`), so the draw
+/// must not move the playhead again; a route the app is not drawing a sidecar over must not either,
+/// whatever an earlier run left behind.
+#[test]
+fn sidecar_clock_only_a_sidecar_over_a_live_remux_is_moved_and_only_by_a_measured_delta() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let live = sidecar_over_admitted_remux(&mut ps);
+    let playhead = remux_started_at(917_000_000_000, 83_000_000);
+    // nothing measured: unchanged
+    assert_eq!(crate::player::sidecar_clock_ns(&ps, playhead), playhead);
+    measured(&mut ps, 914_914_000_000, 83_000_000, 917_000_000_000);
+    assert_eq!(crate::player::sidecar_clock_ns(&ps, playhead), 914_914_000_000);
+    // an embedded pick on the same run: its cues carry the correction already
+    commit_subtitle_selection(&mut ps, 2, 77, true);
+    assert!(!ps.cur_sub_sidecar);
+    assert_eq!(crate::player::sidecar_clock_ns(&ps, playhead), playhead, "embedded cues are not corrected twice");
+    // the reader gave up and the server burns: no app drawing at all
+    commit_subtitle_selection(&mut ps, -1, 79, true);
+    ps.side_subs_refused = true;
+    assert_eq!(crate::player::sidecar_clock_ns(&ps, playhead), playhead);
+    ps.side_subs_refused = false;
+    // the engine run is over: its measurement does not survive it
+    sample_exact_delta(&mut ps, None);
+    assert_eq!(crate::player::sidecar_clock_ns(&ps, playhead), playhead);
+    clear_remux_run(&mut ps);
+    live.finish();
+    cleanup(&mut ps);
+}
+
+/// **The draw's media half.** `player::subtitle_draw` hands the screen the sidecar's source and
+/// the position it samples, so handing the sidecar the raw playhead (the bug) fails here. The
+/// screen's own use of that answer is its six-line call site in `ass_subtitles.rs`, not pinned by
+/// this test.
+#[test]
+fn sidecar_clock_the_draw_asks_the_sidecar_at_the_corrected_position() {
+    const SCRIPT: &[u8] = b"[Script Info]\nScriptType: v4.00+\n[Events]\n\
+        Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,SIDE\n";
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let live = sidecar_over_admitted_remux(&mut ps);
+    crate::player::sidecar::select_loaded_for_test(79, SCRIPT);
+    let drawn = crate::player::sidecar::ass_source(false).expect("fixture: the sidecar is loaded");
+    let playhead = remux_started_at(917_000_000_000, 83_000_000);
+    let attempt = RouteStartAttempt::fixture();
+    ps.begin_attempt_view(attempt, crate::player::attempt_view::Backend::Feed);
+    assert!(ps.ingest_attempt_facts(attempt, crate::player::attempt_view::Backend::Feed,
+        crate::player::attempt_view::AttemptFacts {
+            position_ns: Some(playhead), seen_frame: Some(true), ..Default::default()
+        }));
+    let (source, position) = crate::player::subtitle_draw(&ps).expect("the app draws the sidecar");
+    assert!(std::sync::Arc::ptr_eq(&source, &drawn), "the drawn source is the sidecar, not an embedded track");
+    assert_eq!(position, playhead, "nothing measured yet: drawn exactly as before");
+    measured(&mut ps, 914_914_000_000, 83_000_000, 917_000_000_000);
+    let (source, position) = crate::player::subtitle_draw(&ps).expect("the app draws the sidecar");
+    assert!(std::sync::Arc::ptr_eq(&source, &drawn), "still the sidecar");
+    assert_eq!(position, 914_914_000_000, "drawn at the content whose picture is on screen");
+    assert_ne!(position, playhead, "the raw playhead is exactly the bug");
+    crate::player::sidecar::reset();
+    clear_remux_run(&mut ps);
+    live.finish();
+    cleanup(&mut ps);
+}
+
+/// The screen subtracts the viewer's timing offset from the clock it samples; the offset composes
+/// with the correction, and its range stays the sidecar's.
+#[test]
+fn sidecar_clock_the_viewers_timing_offset_composes_with_the_remux_correction() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    let live = sidecar_over_admitted_remux(&mut ps);
+    let range = crate::player::subtitle_offset_range_ms();
+    let playhead = remux_started_at(475_000_000_000, 83_000_000);
+    measured(&mut ps, 474_474_000_000, 83_000_000, 475_000_000_000);
+    crate::player::restore_subtitle_offset(500);
+    // what `AssSubtitles::update` asks the renderer: the sampled position less the offset
+    let asked_ms = crate::player::sidecar_clock_ns(&ps, playhead) / 1_000_000 - crate::player::subtitle_offset_ms();
+    assert_eq!(asked_ms, 474_474 - 500, "a +500 ms delay shows the cue authored 500 ms earlier, in content time");
+    assert_eq!(crate::player::subtitle_offset_range_ms(), range, "the correction does not move the offset range");
+    crate::player::restore_subtitle_offset(0);
+    clear_remux_run(&mut ps);
+    live.finish();
+    cleanup(&mut ps);
 }
 
 /// PMS discards a DOWNLOADED subtitle when the part's selection moves off it, so while the app
@@ -4785,16 +4930,16 @@ fn embedded_pick_on_a_live_remux_queues_no_retranscode() {
     let live = Live::start(EnhMode::Honor("ac3"));
     install_truehd_remux(&mut ps, &live);
     admit_side_reader(&mut ps);
-    let _ = crate::player::subside::take_test_syncs();
+    let _ = take_side_reader_want(&mut ps);
     pick_embedded(&mut ps);
     assert!(!pending_user_route_intent(UserRouteIntent::Retranscode), "the stream is not touched");
     assert!(claim_route_action().is_none());
     assert!(ps.cur_contract.remux, "still the copy");
     assert_eq!((ps.cur_sub_sid, ps.cur_sub_sidecar, ps.cur_sub_ordinal), (77, false, 2));
-    assert_eq!(crate::player::subside::take_test_syncs(), vec![Some(2)], "the reader starts on the pick");
+    assert_eq!(take_side_reader_want(&mut ps), Some(Some(2)), "the reader starts on the pick");
     commit_subtitle_selection(&mut ps, -1, 0, false);
     assert!(!pending_user_route_intent(UserRouteIntent::Retranscode), "Off needs no rebuild either");
-    assert_eq!(crate::player::subside::take_test_syncs(), vec![None], "and the reader stops");
+    assert_eq!(take_side_reader_want(&mut ps), Some(None), "and the reader stops");
     assert!(decisions(&live.finish()).is_empty());
     cleanup(&mut ps);
 }
@@ -4806,20 +4951,25 @@ fn switching_embedded_tracks_on_a_live_remux_queues_no_retranscode() {
     let live = Live::start(EnhMode::Honor("ac3"));
     install_truehd_remux(&mut ps, &live);
     admit_side_reader(&mut ps);
-    let _ = crate::player::subside::take_test_syncs();
+    let _ = take_side_reader_want(&mut ps);
+    let mut asked = Vec::new();
     pick_embedded(&mut ps);
+    asked.push(take_side_reader_want(&mut ps));
     commit_subtitle_selection(&mut ps, 5, 78, true);
+    asked.push(take_side_reader_want(&mut ps));
     assert!(!pending_user_route_intent(UserRouteIntent::Retranscode));
     assert_eq!(ps.cur_sub_sid, 78);
     // embedded -> sidecar -> embedded: the reader follows each pick, the stream none.
     commit_subtitle_selection(&mut ps, -1, 79, true);
+    asked.push(take_side_reader_want(&mut ps));
     commit_subtitle_selection(&mut ps, 3, 80, true);
+    asked.push(take_side_reader_want(&mut ps));
     assert!(!pending_user_route_intent(UserRouteIntent::Retranscode));
     assert!(claim_route_action().is_none());
     assert_eq!(
-        crate::player::subside::take_test_syncs(),
-        vec![Some(2), Some(5), None, Some(3)],
-        "track 2, switch to 5, a sidecar needs no reader, back to 3"
+        asked,
+        vec![Some(Some(2)), Some(Some(5)), Some(Some(plx_playback_contract::subtitle::SIDE_READER_CLOCK_ONLY)), Some(Some(3))],
+        "track 2, switch to 5, a sidecar reads no track (clock only), back to 3"
     );
     assert!(ps.cur_contract.remux);
     assert!(decisions(&live.finish()).is_empty());
@@ -4837,10 +4987,10 @@ fn embedded_pick_from_a_live_burn_rebuilds_into_the_remux() {
     assert_eq!(ps.cur_contract, enhanced_remux_contract(NONE, true));
     admit_side_reader(&mut ps);
     reset_player_control_for_test(&ps);
-    let _ = crate::player::subside::take_test_syncs();
+    let _ = take_side_reader_want(&mut ps);
     commit_subtitle_selection(&mut ps, 5, 78, true);
     assert!(pending_user_route_intent(UserRouteIntent::Retranscode), "leaving a burn rebuilds once");
-    assert!(crate::player::subside::take_test_syncs().is_empty(), "the new engine starts the reader");
+    assert_eq!(take_side_reader_want(&mut ps), None, "the new engine starts the reader");
     let (action, tail) = claim(&mut ps);
     land(&mut ps, &action, tail);
     assert_eq!(ps.cur_contract, enhanced_remux_contract(NONE, false), "back into the copy");
@@ -4918,7 +5068,7 @@ fn a_cancelled_resolve_restores_the_retained_remuxs_reader_target() {
     install_truehd_remux(&mut ps, &live);
     admit_side_reader(&mut ps);
     pick_embedded(&mut ps);
-    assert!(begin_playback_request());
+    assert!(begin_playback_request().is_some());
     // What `request_play_inner` resets for the incoming item.
     ps.cur_sub_sid = 0;
     ps.cur_sub_sidecar = false;

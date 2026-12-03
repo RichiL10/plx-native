@@ -25,12 +25,12 @@
 //! recycled by [`victim`] frees its cache entry on the way out.
 //!
 //! Rust port of the old src/posters.c; rewritten on std::sync (a `Mutex<Store>` + `Condvar` +
-//! two `task::spawn` workers). The decoded-pixel pointer is stored as an address (usize) so the
+//! two or three `task::spawn` workers, [`workers_for`]). The decoded-pixel pointer is stored as an address (usize) so the
 //! shared `Store` stays `Send`.
 //!
-//! ## Every entry point names a SERVER, and none of them assumes one
+//! ## Plex artwork names its server; public immutable content names its verified digest
 //!
-//! Artwork is per-server in the strongest sense: `/photo/:/transcode?url=…` is a path on ONE
+//! Plex artwork is per-server in the strongest sense: `/photo/:/transcode?url=…` is a path on ONE
 //! PMS, its `url=` is that server's own thumb key, and the token baked into it is that server's
 //! grant. With a friend's shared server merged into one Home, "the current server" is the wrong
 //! host for half the tiles on screen — so a [`ServerId`] rides every call, sits in the slot as
@@ -38,13 +38,23 @@
 //! `plex::client()`; a caller that genuinely means "the server I am browsing" says so by passing
 //! `plex::current_server()`, at the call site, where it is visible.
 //!
+//! The explicit `ServerId::UNSET` namespace is credential-free public content, not a Plex slot. Its HTTPS PNG filename
+//! names its SHA-256, checked on every disk hit and network response; it uses the same workers and cache without PMS IO.
+//!
 //! The server is a FIELD on the slot, not a prefix on the key, deliberately: keys already run
 //! ~140 bytes (an ordinary relative thumb) to ~177 (an absolute headshot — see [`built_key`])
 //! into a fixed [`PT_KEYLEN`]-byte array (see [`Pslot::key`]), and a `u16` compare is also the
 //! cheaper half of the per-frame identity scan, so it goes first.
+mod baked;
+mod card;
+mod cover;
 mod fan;
+mod miss;
 mod refresh;
 mod trace;
+mod workers;
+#[cfg(test)]
+mod baked_tests;
 
 use plx_gfx::img;
 use plx_plex::plex::ServerId;
@@ -136,8 +146,8 @@ const P_EVICTED: c_int = 8;
 /// an HTTP answer that is not transient, or bytes the decoder could not read.
 const P_RETRY: c_int = 7;
 
-/// Speculation may occupy one worker, never both. That leaves capacity for a visible miss that
-/// arrives after the prefetch began; workers cannot interrupt a fetch already off-lock.
+/// Speculation may occupy one worker, never all of them. That leaves capacity for a visible miss
+/// that arrives after the prefetch began; workers cannot interrupt a fetch already off-lock.
 const PREFETCH_OUTSTANDING_MAX: usize = 1;
 
 /// How a store lookup treats the slot it lands on. The difference IS the prefetch's safety story.
@@ -628,6 +638,11 @@ fn built_key(srv: ServerId, path: &str, w: c_int, h: c_int, png: bool) -> Option
     if path.is_empty() {
         return None;
     }
+    if srv == ServerId::UNSET {
+        let key = KEY_MEMO.with(|memo| memo.borrow_mut().get_or_build(srv.raw(), path, w, h, png, 0,
+            || content_png(path).map_or_else(String::new, |_| path.to_owned())));
+        return is_fetchable(&key).then_some(key);
+    }
     let c = plx_plex::plex::client_for(srv)?;
     // The memo's `RefCell` is borrowed only for the lookup. `build` runs under that borrow, and
     // what it calls (`fan::fan_key`, `transcode_request`) is string building on the client: neither
@@ -643,6 +658,12 @@ fn built_key(srv: ServerId, path: &str, w: c_int, h: c_int, png: bool) -> Option
             if let Some(fan) = fan::fan_key(path) {
                 return fan;
             }
+            // The two app-baked deck kinds are already synthetic keys (`/plx/cover/{hex}`,
+            // `/plx/card/…`): they name a recipe, not a server path, carry no token by
+            // construction, and are used as they stand (`plex::artwork` builds and parses them).
+            if is_baked_key(path) {
+                return path.to_owned();
+            }
             transcode_request(c, path, w, h, png)
         })
     });
@@ -651,6 +672,26 @@ fn built_key(srv: ServerId, path: &str, w: c_int, h: c_int, png: bool) -> Option
         return None;
     }
     Some(s)
+}
+
+/// Is `path` a well-formed key of one of the two app-baked deck kinds (a cover or a composite)?
+fn is_baked_key(path: &str) -> bool {
+    plx_plex::plex::artwork::cover_parts(path).is_some() || plx_plex::plex::artwork::card_parts(path).is_some()
+}
+
+/// The per-frame twin of [`is_baked_key`]: a prefix test, for the paths that run for every card
+/// every frame ([`settled_failed`], [`lookup`]'s claim). A key reaching them was built by
+/// [`built_key`], so the prefix is enough.
+fn baked_prefix(key: &str) -> bool {
+    key.starts_with(plx_plex::plex::artwork::COVER_PREFIX) || key.starts_with(plx_plex::plex::artwork::CARD_PREFIX)
+}
+
+/// A public immutable PNG is named by its SHA-256 filename. Its key carries no account or server.
+/// This shared image-source extension is used by catalog previews through the ordinary `Art::Thumb`.
+fn content_png(url: &str) -> Option<plx_data::hudpacks::Sha> {
+    let address = plx_data::hudpacks::address::parse(url).ok()?;
+    if address.dev_source() || !url.starts_with("https://") || url.contains(['?', '#']) { return None }
+    plx_data::hudpacks::Sha::parse(url.rsplit('/').next()?.strip_suffix(".png")?)
 }
 
 /// The transcoder request for `path` drawn in a `w`×`h` logical box — the one builder behind
@@ -833,7 +874,7 @@ fn reset_residency_log_for_test() {
 
 /// The clearLogo transcode request box (was two bare literals inside the old `logo_tex`).
 /// `minSize=1` means COVER, not fit, so a 1:1 source comes back ~600×600 and a 5:1 one ~1200×240 —
-/// both comfortably above anything [`plx_ui::hero_logo`] draws (900×268 worst case), so a hero
+/// both comfortably above anything [`plx_ui::hero_logo`] draws (640×240 worst case), so a hero
 /// logo is always a downscale. Mirrored in `img.rs`'s decode-budget table; change both together.
 const LOGO_REQ_W: c_int = 600;
 const LOGO_REQ_H: c_int = 240;
@@ -841,19 +882,17 @@ const LOGO_REQ_H: c_int = 240;
 /// The ONE clearLogo store key ([`LOGO_REQ_W`]×[`LOGO_REQ_H`] transparent PNG). Its own fn because
 /// the PREFETCH must warm the exact key the draw will later resolve — `(server, path, w, h, png)`
 /// IS the store key, so a warm at a different size (or against a different server) is a different
-/// slot and buys nothing. `None` for an item with no ratingKey.
-fn logo_key(srv: ServerId, rk: &str) -> Option<Rc<str>> {
-    if rk.is_empty() {
-        return None;
-    }
-    built_key(srv, &format!("/library/metadata/{rk}/clearLogo"), LOGO_REQ_W, LOGO_REQ_H, true)
+/// slot and buys nothing. The server's stamped path is also part of the persistent cache key.
+fn logo_key(srv: ServerId, logo: &str) -> Option<Rc<str>> {
+    let path = plx_plex::plex::artwork::logo_path(logo)?;
+    built_key(srv, &path, LOGO_REQ_W, LOGO_REQ_H, true)
 }
 
 /// The prefetch twin of [`logo_src`] — starts the same fetch, takes no texture and no LRU
 /// protection. A hero page whose logo misses draws its title as HERO TEXT and then pops to the
 /// logotype the moment it lands; warming kills that pop the same way it kills the backdrop's.
-fn logo_warm(srv: ServerId, rk: &str) -> Warm {
-    logo_key(srv, rk)
+fn logo_warm(srv: ServerId, logo: &str) -> Warm {
+    logo_key(srv, logo)
         .map(|k| lookup(srv, &k, Touch::Warm).1)
         .unwrap_or(Warm::Known)
 }
@@ -870,8 +909,8 @@ fn logo_warm(srv: ServerId, rk: &str) -> Warm {
 ///
 /// NB it claims a slot even for an item that HAS no logo — the 404 lands as `P_FAILED` and holds it
 /// — so every hero page costs two of the store's [`PT_CAP`] slots, backdrop plus logo.
-fn logo_probe(srv: ServerId, rk: &str) -> Option<PosterKey> {
-    lookup(srv, &logo_key(srv, rk)?, Touch::Draw).0
+fn logo_probe(srv: ServerId, logo: &str) -> Option<PosterKey> {
+    lookup(srv, &logo_key(srv, logo)?, Touch::Draw).0
 }
 
 /// Has this item's clearLogo SETTLED as a miss — the server answered with a non-transient
@@ -879,8 +918,8 @@ fn logo_probe(srv: ServerId, rk: &str) -> Option<PosterKey> {
 /// `P_FAILED`? A pure peek: no LRU touch, no frame stamp, no fetch. `false` while the fetch is
 /// unsent, in flight, parked for a retry, or the pixels are in; the demo-video accounting
 /// (`plx_ui::placeholder`) reads it to tell "will never arrive" from "has not arrived".
-fn logo_failed(srv: ServerId, rk: &str) -> bool {
-    logo_key(srv, rk).is_some_and(|key_s| settled_failed(srv, &key_s))
+fn logo_failed(srv: ServerId, logo: &str) -> bool {
+    logo_key(srv, logo).is_some_and(|key_s| settled_failed(srv, &key_s))
 }
 
 /// [`logo_failed`] for any built key: the slot holding `(srv, path, w, h, png)` is `P_FAILED`.
@@ -895,13 +934,18 @@ fn settled_failed(srv: ServerId, key_s: &str) -> bool {
     let g = store();
     let cache_gen = plx_platform::imgcache::generation();
     let grant_epoch = plx_plex::plex::client_for(srv).map_or(0, |c| c.grant_epoch());
-    (0..PT_CAP).any(|i| {
+    let slot_failed = (0..PT_CAP).any(|i| {
         let s = &g.slots[i];
         s.state == P_FAILED
             && s.cache_gen == cache_gen
             && s.grant_epoch == grant_epoch
             && same_art(s, srv, key_s.as_bytes())
-    })
+    });
+    drop(g);
+    // A deck card's cover or composite that settled as a miss stays one after its slot is recycled
+    // (a `P_FAILED` slot is a victim once no draw touched it for `WANT_STALE_FRAMES` frames, and a
+    // recycled key reads "never requested"): the session's miss set answers for it.
+    slot_failed || (baked_prefix(key_s) && miss::known(srv, key_s, miss::Currency::live(srv)))
 }
 
 /// The slot a miss claims, as a PURE function of what the store looks like: the first EMPTY, else
@@ -1231,8 +1275,17 @@ fn lookup(srv: ServerId, key_s: &str, touch: Touch) -> (Hit, Warm) {
             trace::lost_id(trace::current(), if s.cache_gen != cache_gen { "cache_gen" } else { "grant_epoch" });
         }
     }
-    // Admit speculation only into a quiet visible queue, and never enough of it to occupy both
-    // workers. `Full` tells the caller this frame's one prefetch attempt is spent without claiming
+    // A deck cover or composite that settled as a miss this session is not asked for again (not by
+    // a draw, not by a warm) while the identity it failed under is in force: its slot was recycled,
+    // the miss set was not ([`miss`]). `Known`: a prefetch walks on to its next candidate.
+    if baked_prefix(key_s)
+        && miss::known(srv, key_s, miss::Currency { cache_gen, grant_epoch, token_gen })
+    {
+        trace::outcome("miss_known");
+        return (None, Warm::Known);
+    }
+    // Admit speculation only into a quiet visible queue, and never enough of it to occupy every
+    // worker. `Full` tells the caller this frame's one prefetch attempt is spent without claiming
     // a slot.
     if touch != Touch::Draw && !warm_admissible(&g.slots) {
         return (None, Warm::Full);
@@ -1403,14 +1456,14 @@ impl tex::Source for PosterSource {
         let srv = ServerId::from_raw(srv);
         built_key(srv, path, w, h, png).map_or(Warm::Known, |k| lookup(srv, &k, Touch::Ahead).1)
     }
-    fn logo(&self, srv: u16, rk: &str) -> Option<PosterKey> {
-        logo_probe(ServerId::from_raw(srv), rk)
+    fn logo(&self, srv: u16, logo: &str) -> Option<PosterKey> {
+        logo_probe(ServerId::from_raw(srv), logo)
     }
-    fn logo_warm(&self, srv: u16, rk: &str) -> Warm {
-        logo_warm(ServerId::from_raw(srv), rk)
+    fn logo_warm(&self, srv: u16, logo: &str) -> Warm {
+        logo_warm(ServerId::from_raw(srv), logo)
     }
-    fn logo_failed(&self, srv: u16, rk: &str) -> bool {
-        logo_failed(ServerId::from_raw(srv), rk)
+    fn logo_failed(&self, srv: u16, logo: &str) -> bool {
+        logo_failed(ServerId::from_raw(srv), logo)
     }
     fn failed(&self, srv: u16, path: &str, w: i32, h: i32, png: bool) -> bool {
         art_failed(ServerId::from_raw(srv), path, w, h, png)
@@ -1489,10 +1542,21 @@ fn next_wanted(slots: &[Pslot; PT_CAP]) -> Option<usize> {
     // requests for rows that are gone behind the ones on screen, and a worker that served them in
     // slot order would spend its seconds on pictures nobody sees. Within the newest frame the
     // lowest LRU age is the card drawn first, i.e. reading order. Speculation comes last.
+    //
+    // At most ONE cover is in flight store-wide: a cover is a plex.tv read plus a fetch from Plex's
+    // image host (a WAN round-trip pair, up to the transport's whole budget when the link is down),
+    // so a second cover slot waits while one is LOADING and the other workers keep serving posters.
+    let cover_busy = slots.iter().any(|s| s.state == P_LOADING && is_cover_slot(s));
+    let claimable = |i: usize| slots[i].state == P_WANT && !(cover_busy && is_cover_slot(&slots[i]));
     (0..PT_CAP)
-        .filter(|&i| slots[i].state == P_WANT && slots[i].visible)
+        .filter(|&i| claimable(i) && slots[i].visible)
         .max_by_key(|&i| (slots[i].frame, std::cmp::Reverse(slots[i].use_)))
-        .or_else(|| (0..PT_CAP).find(|&i| slots[i].state == P_WANT))
+        .or_else(|| (0..PT_CAP).find(|&i| claimable(i)))
+}
+
+/// Is this slot a deck cover (`/plx/cover/…`)?
+fn is_cover_slot(s: &Pslot) -> bool {
+    key_bytes(s).starts_with(plx_plex::plex::artwork::COVER_PREFIX.as_bytes())
 }
 
 #[inline]
@@ -1558,7 +1622,7 @@ pub(crate) fn drain_decoded() {
             trace::handoff(i, s.gen);
             let current = s.cache_gen == plx_platform::imgcache::generation();
             // Retain the decoded-byte charge until tex::accept publishes its pending bytes.
-            // A brief double charge is safe; a gap would let both workers over-admit decodes.
+            // A brief double charge is safe; a gap would let the workers over-admit decodes.
             if !current { s.state = P_FAILED; }
             (i, px, w, h, current)
         };
@@ -1699,8 +1763,8 @@ fn first_failure(srv: ServerId, cause: ArtFail) -> bool {
     static LOGGED: Mutex<std::collections::BTreeMap<u16, u32>> =
         Mutex::new(std::collections::BTreeMap::new());
     let bit = 1u32 << cause as u32;
-    // One lock, not load-then-store: this loop runs on more than one thread (`posters_init` spawns
-    // two), so two workers can reach the same cause for the same server at once and only the one
+    // One lock, not load-then-store: this loop runs on more than one thread (`poster::init` spawns
+    // two or three), so two workers can reach the same cause for the same server at once and only the one
     // that flipped the bit may write the line.
     let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
     let word = logged.entry(srv.raw()).or_insert(0);
@@ -1747,6 +1811,21 @@ fn warn_fetch_failed(srv: ServerId, cause: ArtFail) {
     }
 }
 
+/// A deck card's cover or composite settled as a miss: its card draws the next rung. Logged ONCE per
+/// kind per process, with no title, id or URL: a deck of coverless titles would otherwise write a
+/// line each, and the cause that matters (no cover, no logo, no network) is in `discover:` /
+/// `posters: art fetch FAILED` lines of its own.
+fn log_baked_miss(cover: bool) {
+    static LOGGED: [std::sync::atomic::AtomicBool; 2] =
+        [std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false)];
+    if !LOGGED[cover as usize].swap(true, Ordering::Relaxed) {
+        plx_base::eventlog::log(&format!(
+            "posters: a deck card's {} settled as a miss - the card draws its next artwork (further ones like this are silent)",
+            if cover { "Plex cover" } else { "logo composite" }
+        ));
+    }
+}
+
 /// Cumulative network attempts, including stale refreshes. No URL or credential is logged.
 static FETCHES: AtomicU64 = AtomicU64::new(0);
 
@@ -1766,7 +1845,7 @@ fn disk_namespace(client: &plx_plex::plex::Client) -> String {
 }
 
 /// Diagnostic snapshot only: reading counters must never initialize or scan the disk cache
-/// on the frame thread. The two demand workers are the only callers that open it.
+/// on the frame thread. The demand workers are the only callers that open it.
 pub(crate) fn log_cache_stats() {
     let s = plx_platform::imgcache::stats();
     let queued = note_backlog(&store().slots);
@@ -1841,6 +1920,63 @@ fn load_art<T>(
         }
     }
     out
+}
+
+/// The pure half of [`refetch_art`]: what a server's answer yields. The decoded art (`None` for a
+/// failed fetch, an empty body or bytes the decoder rejects) and the bytes to write back under the
+/// source's transcode key: only bytes that DECODED, and only while the bake is still the identity
+/// in force, so a bad answer never replaces a good image and a stale bake never files under a
+/// namespace it no longer belongs to.
+fn refetched<T>(
+    outcome: plx_plex::plex::ArtFetch,
+    still_current: impl FnOnce() -> bool,
+    mut decode: impl FnMut(&[u8]) -> Option<T>,
+) -> (Option<T>, Option<Vec<u8>>) {
+    match outcome {
+        plx_plex::plex::ArtFetch::Bytes(b) if !b.is_empty() => match decode(&b) {
+            Some(art) => {
+                let write = still_current();
+                (Some(art), write.then_some(b))
+            }
+            None => (None, None),
+        },
+        _ => (None, None),
+    }
+}
+
+/// Fetch one built request from the SERVER, ignoring what the disk holds, and decode it: the
+/// refresh a composite's stale source needs NOW rather than on the refresh lane ([`load_art`]
+/// serves a stale entry as a hit and only reports it). `load_art`'s write, after a successful
+/// decode and under the transcode key, is made here too (see [`refetched`]), so the hero and the next
+/// bake see the fresh source. `still_current` is asked once, after the bytes decoded.
+fn refetch_art<T>(
+    client: &plx_plex::plex::Client,
+    srv: ServerId,
+    key_s: &str,
+    cache_gen: u64,
+    still_current: impl FnOnce() -> bool,
+    decode: impl FnMut(&[u8]) -> Option<T>,
+) -> Option<T> {
+    if cache_gen != plx_platform::imgcache::generation() {
+        return None;
+    }
+    FETCHES.fetch_add(1, Ordering::Relaxed);
+    let outcome = client.fetch_built_outcome(key_s);
+    if !matches!(outcome, plx_plex::plex::ArtFetch::Bytes(_)) {
+        warn_fetch_failed(srv, ArtFail::NoResponse);
+    }
+    let (art, write) = refetched(outcome, still_current, decode);
+    if let Some(bytes) = write {
+        let disk = if crate::dev::scenarios::imagecache_bypass_armed() {
+            None
+        } else {
+            plx_platform::imgcache::classify(&disk_namespace(client), key_s)
+        };
+        if let Some(k) = &disk {
+            plx_platform::imgcache::write_at(cache_gen, k, &bytes);
+        }
+    }
+    art
 }
 
 /// The worker's real [`fan::FanIo`]: the baked PNG under its own disk key, the collection's
@@ -1941,9 +2077,43 @@ fn bake_fan(
 
 /// BACKGROUND worker: claim a request, read disk or fetch and decode off-lock, publish pixels.
 /// RAM/GPU residency stays bounded independently of the number of persistent images.
+/// Public content shares the durable image cache and the existing decode workers. Every disk hit
+/// is checked too; a corrupt cache file cannot bypass the catalog's preview hash.
+fn load_content_png<T>(url: &str, sha: plx_data::hudpacks::Sha, cache_gen: u64,
+    mut decode: impl FnMut(&[u8]) -> Option<T>) -> Loaded<T> {
+    let mut out = Loaded { art: None, from_disk: false, stale: None, transient: false };
+    let disk = plx_platform::imgcache::classify_content(&sha.hex());
+    if let Some(key) = &disk {
+        if let Some(hit) = plx_platform::imgcache::read_at(cache_gen, key) {
+            if plx_data::hudpacks::Sha::of(&hit.bytes) == sha {
+                if let Some(art) = decode(&hit.bytes) {
+                    out.art = Some(art); out.from_disk = true; return out;
+                }
+            }
+            plx_platform::imgcache::remove_at(cache_gen, key);
+        }
+    }
+    if cache_gen != plx_platform::imgcache::generation() { return out }
+    FETCHES.fetch_add(1, Ordering::Relaxed);
+    let reply = plx_net::net::request_result_evidence(url, &[], "GET", None, plx_net::net::API, false,
+        Some(plx_platform::imgcache::MAX_FILE), None, false);
+    match reply {
+        Ok(reply) if reply.status == 200 && plx_data::hudpacks::Sha::of(&reply.body) == sha => {
+            out.art = decode(&reply.body);
+            if out.art.is_some() {
+                if let Some(key) = &disk { plx_platform::imgcache::write_at(cache_gen, key, &reply.body); }
+            }
+        }
+        Ok(reply) if matches!(reply.status, 408 | 429 | 500..=599) => out.transient = true,
+        Err(_) => out.transient = true,
+        _ => (),
+    }
+    out
+}
+
 fn poster_worker() {
     loop {
-        let (idx, key_s, srv, gen, cache_gen, token_gen) = {
+        let (idx, key_s, srv, gen, cache_gen, token_gen, grant_epoch) = {
             let mut g = store();
             let idx = loop {
                 if g.quit { return; }
@@ -1956,19 +2126,58 @@ fn poster_worker() {
             };
             let s = &mut g.slots[idx];
             s.state = P_LOADING;
-            (idx, String::from_utf8_lossy(key_bytes(s)).into_owned(), s.srv, s.gen, s.cache_gen, s.token_gen)
+            (idx, String::from_utf8_lossy(key_bytes(s)).into_owned(), s.srv, s.gen, s.cache_gen, s.token_gen, s.grant_epoch)
         };
         trace::worker_start(idx, gen);
         let (mut w, mut h) = (0, 0);
         let mut px = std::ptr::null_mut();
         let mut stale = None;
         let mut transient = false;
+        let mut baked_final = false;
         // Revoked servers cannot use disk as a route around sign-out. Keep this client snapshot
         // for both identity and transport; a later registry repoint must not mix the two.
-        if let Some(client) = plx_plex::plex::client_for(srv)
+        if let Some(sha) = (srv == ServerId::UNSET).then(|| content_png(&key_s)).flatten() {
+            let loaded = load_content_png(&key_s, sha, cache_gen, |b| {
+                let (mut dw, mut dh) = (0, 0);
+                let p = img::img_decode_rgba(b.as_ptr(), b.len() as c_int, &mut dw, &mut dh);
+                (!p.is_null()).then_some((p, dw, dh))
+            });
+            if let Some((p, dw, dh)) = loaded.art { (px, w, h) = (p, dw, dh); }
+            transient = loaded.transient;
+        } else if let Some(client) = plx_plex::plex::client_for(srv)
             .filter(|c| cache_gen == plx_platform::imgcache::generation() && c.token_gen() == token_gen)
         {
-            if let Some((rk, stamp)) = fan::parse_fan_key(&key_s) {
+            let hex = plx_plex::plex::artwork::cover_parts(&key_s);
+            let card = plx_plex::plex::artwork::card_parts(&key_s);
+            if hex.is_some() || card.is_some() {
+                // A deck card's cover or composite. Never `Transient` for a cover (every failure is a
+                // session-latched miss, see `cover`), and a composite's `Transient` is a server that
+                // did not answer: parked for the store's backoff like any art.
+                let (bake, disk) = match (hex, card) {
+                    (Some(hex), _) => workers::bake_cover(client, hex, cache_gen, token_gen),
+                    (None, Some((logo, art))) => workers::bake_card(client, logo, art, cache_gen, token_gen),
+                    (None, None) => unreachable!("checked above"),
+                };
+                match bake.got {
+                    fan::Got::Ok(out) => {
+                        px = img::img_malloc_copy(&out.px, || format!("{}x{} deck card art", out.w, out.h));
+                        (w, h) = (out.w as c_int, out.h as c_int);
+                        if bake.stale {
+                            stale = disk.map(|k| (client, k));
+                        }
+                    }
+                    fan::Got::Final => {
+                        miss::settle(srv, &key_s, miss::Currency { cache_gen, grant_epoch, token_gen }, bake.lasting);
+                        log_baked_miss(hex.is_some());
+                        baked_final = true;
+                        // A stale marker is revalidated like any stale entry.
+                        if bake.stale {
+                            stale = disk.map(|k| (client, k));
+                        }
+                    }
+                    fan::Got::Transient => transient = true,
+                }
+            } else if let Some((rk, stamp)) = fan::parse_fan_key(&key_s) {
                 match bake_fan(client, srv, rk, stamp, cache_gen, token_gen) {
                     fan::Got::Ok(out) => {
                         px = img::img_malloc_copy(&out.px, || format!("{}x{} collection {rk} fan", out.w, out.h));
@@ -2019,12 +2228,62 @@ fn poster_worker() {
             } else { false }
         };
         if !accepted && !px.is_null() { img::img_free(px); }
-        if accepted {
-            if let Some((client, key)) = stale {
-                refresh::enqueue(client, key_s, key, cache_gen, token_gen);
-            }
+        queue_refresh(accepted, baked_final, stale, key_s, cache_gen, token_gen);
+    }
+}
+
+/// Queue the stale source this load was served from for revalidation, once its answer is out: a
+/// decode the store took (`accepted`), or a baked kind's settled `Final` (`baked_final`: a "no
+/// cover" marker older than the disk tier's `REFRESH_AFTER` answers without dialling and decodes
+/// nothing, so no pixels are ever accepted for it, yet the title may have gained a cover since).
+/// A load that ended before any answer (a transient failure) is the store's retry, not a refresh.
+fn queue_refresh(
+    accepted: bool,
+    baked_final: bool,
+    stale: Option<(&'static plx_plex::plex::Client, plx_platform::imgcache::DiskKey)>,
+    key_s: String,
+    cache_gen: u64,
+    token_gen: u32,
+) {
+    if accepted || baked_final {
+        if let Some((client, key)) = stale {
+            refresh::enqueue(client, key_s, key, cache_gen, token_gen);
         }
     }
+}
+
+/// Fetch + decode workers on a set with fewer than [`ROOMY_CORES`] cores or [`ROOMY_MEM_KIB`] of RAM
+/// (and when either could not be read).
+const WORKERS_DEFAULT: usize = 2;
+/// Fetch + decode workers on a roomier set. Measured on a four-core, 2.7 GB set against a slow
+/// server (100 ms per image, 377 uncached posters scrolled a row every 120 ms): three workers got
+/// about a fifth more posters on screen within half a second than two, for roughly 8 MB less free
+/// RAM and about a frame per second less while scrolling. That run had a cold disk cache, so its
+/// workers mostly waited on a socket: the frame cost with a warm cache, where three decodes run
+/// back to back on the frame thread's cores, is NOT determined. The slot holds a finished decode
+/// until the upload queue takes it, and [`DECODE_BACKLOG_MAX`] gates when a decode STARTS, so a
+/// third worker adds one more decode in flight (up to one 1920x1080 backdrop, about 8.3 MB)
+/// beyond that budget, not a bigger queue (the peak queued bytes read 7.4 MB with two workers and
+/// 7.8 MB with three, posters only).
+const WORKERS_ROOMY: usize = 3;
+/// The core count from which a set gets [`WORKERS_ROOMY`].
+const ROOMY_CORES: usize = 4;
+/// The RAM (`MemTotal`, in KiB) from which a set gets [`WORKERS_ROOMY`]: 2 GiB.
+const ROOMY_MEM_KIB: u64 = 2 * 1024 * 1024;
+
+/// How many poster workers a set gets: three on a set with at least [`ROOMY_CORES`] cores and
+/// [`ROOMY_MEM_KIB`] of RAM, two on anything smaller or anything that could not be read.
+fn workers_for(cores: Option<usize>, mem_total_kib: Option<u64>) -> usize {
+    match (cores, mem_total_kib) {
+        (Some(c), Some(m)) if c >= ROOMY_CORES && m >= ROOMY_MEM_KIB => WORKERS_ROOMY,
+        _ => WORKERS_DEFAULT,
+    }
+}
+
+/// `MemTotal` in KiB from the text of `/proc/meminfo`.
+fn mem_total_kib(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find(|l| l.starts_with("MemTotal:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// Spawn the poster workers. No config is threaded in: each request carries its own server
@@ -2038,9 +2297,13 @@ pub(crate) fn init() {
         g.slots = [Pslot::ZERO; PT_CAP];
         g.workers.clear();
     }
+    let cores = std::thread::available_parallelism().ok().map(std::num::NonZeroUsize::get);
+    let mem = std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| mem_total_kib(&t));
+    let workers = workers_for(cores, mem);
+    plx_base::eventlog::log(&format!("posters: workers={workers} cores={cores:?} mem_kib={mem:?}"));
     // filter_map, not map: a refused worker is one fewer decoder, not a dead app. Artwork degrades
-    // to whatever the survivors can fetch (and to nothing at all if both are refused).
-    let handles: Vec<JoinHandle<()>> = (0..2)
+    // to whatever the survivors can fetch (and to nothing at all if every one is refused).
+    let handles: Vec<JoinHandle<()>> = (0..workers)
         .filter_map(|_| plx_base::task::spawn("poster", poster_worker))
         .collect();
     store().workers = handles;
@@ -2135,7 +2398,7 @@ mod tests {
     /// the load-bearing half: an owned `BrowseStore::pump` adopts every registered slot as a source
     /// and spawns a discovery worker for it, so a server left behind here would have another module's tests
     /// dialling a dead loopback port on a background thread.
-    struct Fresh(#[allow(dead_code)] plx_base::testlock::Serial);
+    pub(super) struct Fresh(#[allow(dead_code)] plx_base::testlock::Serial);
     impl Drop for Fresh {
         fn drop(&mut self) {
             plx_plex::plex::reset_servers_for_test();
@@ -2144,7 +2407,7 @@ mod tests {
     }
     /// `register_for_test`, not the public `register`: the latter resolves the device id through
     /// `session::load`, which mints and PERSISTS a uuid on a host that has no session file.
-    fn one_server() -> (Fresh, ServerId, &'static str) {
+    pub(super) fn one_server() -> (Fresh, ServerId, &'static str) {
         let g = plx_base::testlock::serial();
         plx_plex::plex::reset_servers_for_test();
         reset_key_memo();
@@ -2182,7 +2445,7 @@ mod tests {
 
     /// Build a key through the real [`built_key`] — the same call `lookup` makes for a draw —
     /// so these grade the string a draw actually receives, not a reimplementation of it.
-    fn key_for(srv: ServerId, src: &str, w: c_int, h: c_int, png: c_int) -> String {
+    pub(super) fn key_for(srv: ServerId, src: &str, w: c_int, h: c_int, png: c_int) -> String {
         built_key(srv, src, w, h, png != 0).map(|k| k.to_string()).unwrap_or_default()
     }
 
@@ -4001,8 +4264,31 @@ mod tests {
         assert_eq!(builds.get(), 4);
     }
 
+    /// The worker count is a tier on what the set reports, and anything unreadable is the small tier.
+    #[test]
+    fn workers_for_gives_three_only_to_a_roomy_set() {
+        assert_eq!(workers_for(Some(4), Some(2_678_680)), 3, "four cores and 2.7 GB");
+        assert_eq!(workers_for(Some(8), Some(2 * 1024 * 1024)), 3, "2 GiB is the floor, inclusive");
+        assert_eq!(workers_for(Some(2), Some(4 * 1024 * 1024)), 2, "two cores");
+        assert_eq!(workers_for(Some(3), Some(4 * 1024 * 1024)), 2, "just under four cores");
+        assert_eq!(workers_for(Some(4), Some(1024 * 1024)), 2, "four cores but 1 GB");
+        assert_eq!(workers_for(Some(4), Some(2 * 1024 * 1024 - 1)), 2, "just under 2 GiB");
+        assert_eq!(workers_for(None, Some(4 * 1024 * 1024)), 2, "cores unknown");
+        assert_eq!(workers_for(Some(4), None), 2, "memory unknown");
+        assert_eq!(workers_for(None, None), 2, "nothing known");
+    }
+
+    #[test]
+    fn mem_total_kib_reads_the_meminfo_line() {
+        assert_eq!(mem_total_kib("MemTotal:        2678680 kB\nMemFree:          145440 kB\n"), Some(2_678_680));
+        assert_eq!(mem_total_kib("MemFree: 1 kB\nMemTotal: 7 kB\n"), Some(7), "not only the first line");
+        assert_eq!(mem_total_kib("MemFree: 1 kB\n"), None);
+        assert_eq!(mem_total_kib("MemTotal: lots kB\n"), None);
+        assert_eq!(mem_total_kib(""), None);
+    }
+
     /// The prefetch gate sees every stage of a fetch. If this ever loosens, the prefetch quietly
-    /// starts competing with the tiles on screen for the two workers.
+    /// starts competing with the tiles on screen for the workers.
     #[test]
     fn idle_of_sees_every_stage_of_a_fetch() {
         assert!(

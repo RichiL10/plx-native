@@ -16,10 +16,11 @@
 //! `CTRL_RIGHT - pw` and bottom 764 for both menus (the classic pin test below).
 //!
 //! **The panel's size** is `(MENU_MAX_W, need_h)`: the widest a menu hugs its rows (the track menu and More
-//! between `PLAYER_MENU_MIN_W` and `MENU_MAX_W`) and the menu's own `NEED_H`, the tallest app-owned page it can
-//! show. The side is decided by `need_h` alone (that is the placer's contract) and a side to the left or right
+//! between `PLAYER_MENU_MIN_W` and `MENU_MAX_W`) and the menu's own room: `track_menu::NEED_H`, and for More
+//! `more_menu::need_h(folds)`, which is the tallest page up to three folded rows and grows past it from four. The
+//! side is decided by `need_h` alone (that is the placer's contract) and a side to the left or right
 //! must hold the panel's WIDTH, so the widest width is the conservative one: a side that holds it holds any
-//! narrower panel. The numbers are the menus' own (`track_menu::NEED_H`, `more_menu::NEED_H`), copied nowhere.
+//! narrower panel. The numbers are the menus' own, copied nowhere.
 //!
 //! **The four invariants**, each a predicate below over the placed rect:
 //! - **M1 `HUD-E1301` menu-opener**: the menu never intersects its opener's rest or popped (`CTRL_FOCUS_SCALE`)
@@ -38,8 +39,8 @@
 //! **M5 is not here.** The overscan audit's menu rects coming from the placer rather than from constants is the
 //! renderer's (PR7): this lint cannot see the renderer and does not pretend to.
 //!
-//! **Which states.** Every compiled state of the language (state x slot x valuation, and a Skip state's credits
-//! layout, `CompiledState::skip_alt`): a menu opens from any state that draws its opener, and the reference
+//! **Which states.** Every compiled state of the language (state x slot x valuation, and every distinct
+//! Skip/Watch layout from `CompiledState::skip_variants`): a menu opens from any state that draws its opener, and the reference
 //! needs the Start side in its chapters-plus-info state. A violation is reported ONCE per (code, opener
 //! item) in the first state, in `Compiled::states` order, that has it; fixing the node fixes it everywhere,
 //! and the finding's context names that one state. The pointer is always the opener's item.
@@ -64,11 +65,16 @@ use super::lint::testing::{Base, InvalidCase};
 pub(super) fn check(cx: &LangCtx<'_>, out: &mut Vec<Finding>) {
     for state in cx.states() {
         // a Skip state whose credits pill changes the layout is a second layout of the same state
-        for variant in std::iter::once(state.state).chain(state.state.skip_alt.as_deref()) {
+        for (_, variant) in state.state.skip_variants() {
             let here = StateCtx { key: state.key, state: variant };
-            for finding in findings(cx, &here) {
-                if !out.iter().any(|f| f.code == finding.code && f.pointer == finding.pointer) {
-                    out.push(finding);
+            // More's root grows with the folded rows (R2), so its room is asked at every count from none up to
+            // the most the package folds: the rows a movie or a playback leaves out shorten the root, and each
+            // shorter root must still find its room
+            for folds in 0..=cx.compiled.folds().len() {
+                for finding in findings(cx, &here, folds) {
+                    if !out.iter().any(|f| f.code == finding.code && f.pointer == finding.pointer) {
+                        out.push(finding);
+                    }
                 }
             }
         }
@@ -105,19 +111,19 @@ impl Menu {
         }
     }
 
-    /// The menu's own `NEED_H`.
-    fn need_h(self) -> f32 {
+    /// The menu's own `NEED_H`; More's root asks more when it lists `folds` folded rows ([`more_menu::need_h`]).
+    fn need_h(self, folds: usize) -> f32 {
         match self {
             Menu::Tracks => track_menu::NEED_H,
-            Menu::More => more_menu::NEED_H,
+            Menu::More => more_menu::need_h(folds),
         }
     }
 
-    /// The menu's own call of the shared placer.
-    fn place(self, anchor: Rect, size: (f32, f32)) -> Anchored {
+    /// The menu's own call of the shared placer, deciding the side on `need_h`.
+    fn place(self, anchor: Rect, size: (f32, f32), need_h: f32) -> Anchored {
         match self {
             Menu::Tracks => track_menu::place_panel(anchor, size),
-            Menu::More => more_menu::place_panel(anchor, size),
+            Menu::More => more_menu::place_panel(anchor, size, need_h),
         }
     }
 }
@@ -133,13 +139,15 @@ struct Opener<'a> {
     /// the pointer of the segment holding it
     segment: &'a str,
     menu: Menu,
+    /// the height the menu needs of its room for this fold count ([`Menu::need_h`])
+    need_h: f32,
     align: SegmentAlign,
     anchor: Rect,
     placed: Anchored,
 }
 
-/// Every control of `state` that opens a menu, with its menu placed.
-fn openers(state: &CompiledState) -> Vec<Opener<'_>> {
+/// Every control of `state` that opens a menu, with its menu placed for a More root listing `folds` folded rows.
+fn openers(state: &CompiledState, folds: usize) -> Vec<Opener<'_>> {
     let mut out = Vec::new();
     for (index, control) in state.controls.iter().enumerate() {
         let Some(menu) = Menu::opened_by(&control.command) else { continue };
@@ -147,8 +155,9 @@ fn openers(state: &CompiledState) -> Vec<Opener<'_>> {
         let segment = segment_of(pointer);
         let align = state.segment_align(segment);
         let anchor = state.menu_anchor(index).expect("an index of `controls`");
-        let placed = menu.place(anchor, (MENU_MAX_W, menu.need_h()));
-        out.push(Opener { index, control, pointer, segment, menu, align, anchor, placed });
+        let need_h = menu.need_h(folds);
+        let placed = menu.place(anchor, (MENU_MAX_W, need_h), need_h);
+        out.push(Opener { index, control, pointer, segment, menu, need_h, align, anchor, placed });
     }
     out
 }
@@ -232,8 +241,8 @@ fn where_(state: &StateCtx<'_>) -> String {
 }
 
 /// Every finding of the openers of `state`.
-fn findings(cx: &LangCtx<'_>, state: &StateCtx<'_>) -> Vec<Finding> {
-    let found = openers(state.state);
+fn findings(cx: &LangCtx<'_>, state: &StateCtx<'_>, folds: usize) -> Vec<Finding> {
+    let found = openers(state.state, folds);
     let mut out = Vec::new();
     for o in &found {
         out.extend(m1(cx, state, o));
@@ -273,7 +282,7 @@ fn m1(cx: &LangCtx<'_>, state: &StateCtx<'_>, o: &Opener<'_>) -> Option<Finding>
 }
 
 fn m2(cx: &LangCtx<'_>, state: &StateCtx<'_>, o: &Opener<'_>) -> Option<Finding> {
-    let need_h = o.menu.need_h();
+    let need_h = o.need_h;
     let why = safe_shortfall(o.placed.rect, need_h)?;
     let mut ctx = ctx_for(cx, state);
     ctx.rects = vec![named("menu", o.placed.rect), named("safe", SAFE)];
@@ -418,6 +427,29 @@ pub(super) const INVALID: &[super::lint::testing::InvalidCase] = &[
         skew: 0.0,
         also: &[],
     },
+    // the minimal package places only `open_more`, so More's root lists five folded rows (Previous, Next, the track
+    // menu, From Beginning, Go to Detail) and asks 668 px of room where the menus' 600 used to be (`more_menu::need_h`).
+    // The row is lifted to y 737, which leaves 655 px above it: 600 held, 668 does not. A second control in the
+    // segment, 1000 px away, widens `more`'s anchor to x 680..1784, so neither the Start side (556 px) nor the End side
+    // holds the 650-wide panel either, and the placer cuts it to the 655 px above. Without the fold the same package
+    // is clean (`a_folded_root_asks_for_the_room_its_rows_need`)
+    InvalidCase {
+        name: "a minimal package whose folded More root outgrows the room above its opener",
+        code: "HUD-E1302",
+        pointer: "/layout/block/1/cells/0/segment/items/0",
+        base: Base::Minimal,
+        edits: &[
+            (r#""inset": "MD","#, r#""inset": 237,"#),
+            (r#""segment": { "id": "right", "items": ["#, r#""segment": { "id": "right", "gap": 1000, "items": ["#),
+            (
+                r#"{ "id": "more", "command": "open_more", "widget": "disc", "size": 52 }"#,
+                r#"{ "id": "more", "command": "open_more", "widget": "disc", "size": 52 }, { "id": "play", "command": "toggle_play", "widget": "disc", "size": 52 }"#,
+            ),
+        ],
+        langs: &[],
+        skew: 0.0,
+        also: &[],
+    },
 ];
 
 /// `(code, reason)` for a code of this module that no parseable package can reach, covered by a synthetic
@@ -433,17 +465,16 @@ mod tests {
     use super::super::compile::{compile, widen, CompileCtx};
     use super::super::lint::testing::assert_case;
     use super::super::lint::{lint, LintLang, LintOptions};
-    use super::super::parse;
     use super::super::reach::Slot;
-    use super::super::BUILTIN_CLASSIC;
+    use super::super::CLASSIC_HUD;
     use super::*;
     use crate::player_hud::classic::{CTRL_H, CTRL_RIGHT, CTRL_Y};
 
-    const REFERENCE: &str = include_str!("fixtures/reference.plxhud.json");
-    const MINIMAL: &str = include_str!("fixtures/minimal.plxhud.json");
-    const HERO: &str = include_str!("fixtures/hero-center.plxhud.json");
-    const TABS: &str = include_str!("fixtures/tabs.plxhud.json");
-    const PALETTE: &str = include_str!("fixtures/palette.plxhud.json");
+    const REFERENCE: &str = include_str!("fixtures/reference/hud.json");
+    const MINIMAL: &str = include_str!("fixtures/minimal/hud.json");
+    const HERO: &str = include_str!("fixtures/hero-center/hud.json");
+    const TABS: &str = include_str!("fixtures/tabs/hud.json");
+    const PALETTE: &str = include_str!("fixtures/palette/hud.json");
 
     /// Every case of [`INVALID`] yields exactly its code at its pointer, in all eleven languages.
     #[test]
@@ -458,8 +489,8 @@ mod tests {
     #[test]
     fn classic_and_the_reference_place_both_menus_cleanly_in_all_eleven_languages() {
         let langs = LintLang::shipped();
-        assert_eq!(langs.len(), 11);
-        for (name, text) in [("classic", BUILTIN_CLASSIC), ("reference", REFERENCE)] {
+        assert_eq!(langs.len(), 12);
+        for (name, text) in [("classic", CLASSIC_HUD), ("reference", REFERENCE)] {
             let found: Vec<_> = lint(text, &ShippedMeasure, &langs).into_iter().filter(|f| f.code.starts_with("HUD-E13")).collect();
             assert!(found.is_empty(), "{name}: {found:?}");
         }
@@ -478,7 +509,7 @@ mod tests {
     /// Run `f` over a compile of `text` in English.
     fn with_cx<R>(text: &str, f: impl FnOnce(&LangCtx<'_>) -> R) -> R {
         let lang = LintLang::for_tag("en").expect("English");
-        let package = parse::parse(text.as_bytes()).package.expect("a package");
+        let package = crate::hud_format::fixtures::parse(text.as_bytes()).package.expect("a package");
         let compiled = compile(&package, &ShippedMeasure, CompileCtx { labels: lang.labels.clone() });
         let opts = LintOptions::default();
         f(&LangCtx { package: &package, compiled: &compiled, measure: &ShippedMeasure, lang: &lang, opts: &opts })
@@ -496,9 +527,9 @@ mod tests {
     /// is exactly the rect each menu's overscan audit reports.
     #[test]
     fn classic_places_both_menus_where_the_constants_did() {
-        with_cx(BUILTIN_CLASSIC, |cx| {
+        with_cx(CLASSIC_HUD, |cx| {
             let state = state_of(cx, 0, Slot::Discs);
-            let found = openers(state.state);
+            let found = openers(state.state, 0);
             assert_eq!(found.iter().map(|o| o.control.id.as_str()).collect::<Vec<_>>(), ["subs", "audio", "more"]);
             // (opener, the panel sizes of its menu's pins): (width, height)
             let pins: [(&str, &[(f32, f32)]); 3] = [
@@ -516,7 +547,7 @@ mod tests {
                 assert_eq!(o.anchor.x + o.anchor.w, CTRL_RIGHT, "{id}: the anchor runs to the segment's outer edge");
                 assert_eq!((o.anchor.y, o.anchor.h), (CTRL_Y, CTRL_H), "{id}: the opener's own band");
                 for &(w, h) in sizes {
-                    let placed = o.menu.place(o.anchor, (w, h));
+                    let placed = o.menu.place(o.anchor, (w, h), o.need_h);
                     assert_eq!(placed.side, Side::Above, "{id}");
                     assert_eq!(
                         (placed.rect.x + placed.rect.w, placed.rect.y + placed.rect.h, placed.rect.w, placed.rect.h),
@@ -525,7 +556,7 @@ mod tests {
                     );
                     assert_eq!(placed.rect.x, CTRL_RIGHT - w, "{id}");
                 }
-                let widest = o.menu.place(o.anchor, (MENU_MAX_W, SCR_H)).rect;
+                let widest = o.menu.place(o.anchor, (MENU_MAX_W, SCR_H), o.need_h).rect;
                 assert_eq!(widest, if o.menu == Menu::Tracks { tracks_audit } else { more_audit }, "{id}: the overscan audit's rect");
                 // and the whole answer for this opener is clean
                 assert!(m1(cx, &state, o).is_none() && m2(cx, &state, o).is_none() && m3(cx, &state, o).is_none(), "{id}");
@@ -539,10 +570,37 @@ mod tests {
     fn the_reference_opens_more_beside_the_gear_when_the_sections_are_up() {
         with_cx(REFERENCE, |cx| {
             let state = state_of(cx, super::super::compile::OPEN_CHAPTERS | super::super::compile::OPEN_INFO, Slot::Discs);
-            let found = openers(state.state);
+            let found = openers(state.state, 0);
             let more = found.iter().find(|o| o.menu == Menu::More).expect("the gear");
             assert_eq!(more.placed.side, Side::Start, "{:?}", more.placed);
             assert!(found.iter().all(|o| m1(cx, &state, o).is_none() && m2(cx, &state, o).is_none() && m3(cx, &state, o).is_none()));
+        });
+    }
+
+    /// **A folded root asks for the room its rows need, and only a package that folds them is asked.** The case
+    /// above is clean at every count of folded rows below its five (the root asks 600 up to three rows, 608 at four,
+    /// and 655 px is room enough), and the fifth makes it 668. Classic folds nothing, so its More menu asks 600 as it
+    /// always did.
+    #[test]
+    fn a_folded_root_asks_for_the_room_its_rows_need() {
+        assert_eq!(more_menu::need_h(0), more_menu::NEED_H, "no folded row: the tallest page decides, as before");
+        assert_eq!(more_menu::need_h(3), more_menu::NEED_H, "three rows still fit the 600 the Quality page asks");
+        assert_eq!(more_menu::need_h(4), 608.0);
+        assert_eq!(more_menu::need_h(5), 668.0);
+        assert_eq!(more_menu::need_h(7), 788.0);
+        let text = super::super::lint::testing::apply(Base::Minimal, INVALID[3].edits);
+        with_cx(&text, |cx| {
+            assert_eq!(cx.compiled.folds().len(), 5, "the package folds five commands");
+            let state = state_of(cx, 0, Slot::Discs);
+            for folds in 0..=5 {
+                let found = openers(state.state, folds);
+                let more = found.iter().find(|o| o.menu == Menu::More).expect("the gear");
+                assert_eq!(m2(cx, &state, more).is_some(), folds == 5, "{folds} folded rows: {:?}", more.placed);
+            }
+        });
+        with_cx(CLASSIC_HUD, |cx| {
+            assert!(cx.compiled.folds().is_empty());
+            assert!(cx.states().all(|s| openers(s.state, 0).iter().all(|o| o.need_h == 600.0)));
         });
     }
 
@@ -643,9 +701,9 @@ mod tests {
 
     /// A classic opener placed by hand where the placer never would: `rect` over `o.control`.
     fn with_placement<R>(rect: Rect, side: Side, f: impl FnOnce(&LangCtx<'_>, &StateCtx<'_>, &Opener<'_>) -> R) -> R {
-        with_cx(BUILTIN_CLASSIC, |cx| {
+        with_cx(CLASSIC_HUD, |cx| {
             let state = state_of(cx, 0, Slot::Discs);
-            let mut found = openers(state.state);
+            let mut found = openers(state.state, 0);
             let mut more = found.pop().expect("the gear");
             more.placed = Anchored { rect, side };
             f(cx, &state, &more)

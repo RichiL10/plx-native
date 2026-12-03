@@ -53,18 +53,19 @@
 use super::origin::Origin;
 use super::probe::Location;
 mod playback_options;
-pub use playback_options::{DolbyVisionMode, InstantDpadSeeking};
+pub use playback_options::{MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, UriEngine};
 
-pub use prefs::{DolbyVisionModePref, InstantDpadSeekingPref, HoldHintTaughtPref, effective, own_prefs, persist_profile_pref, put_own, stored_effective, tenure, AudioEnhancementsPref,
+pub use prefs::{IntroSkipPref, CreditsSkipPref, DolbyVisionModePref, InstantDpadSeekingPref, UriEnginePref, HoldHintTaughtPref, effective, effective_hud, own_prefs, persist_profile_hud, persist_profile_pref, put_own, stored_effective, stored_effective_hud, tenure, HudSelectionPref, AudioEnhancementsPref,
     DeckPressPref, DirectPlayModePref, HdrOverlayBrightnessPref, NextEpisodeModePref, Preferences, ProfilePrefs, ProfilePrefsPref,
     ProfilePrefsRecord, ProfileSetting, ProfileWrite, QualityPref, Row, Setting, SkipIntervalPref,
-    SubtitlePositionPref, SubtitleSizePref, SubtitleTonePref, TrailerAutoplayPref, UiResolutionPref, UnderPostersPref};
+    SubtitlePositionPref, SubtitleSizePref, SubtitleTonePref, TrailerAutoplayPref, HudEndTimePref, UiResolutionPref, UnderPostersPref};
 use prefs::ProfileMemory;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Mutex;
 use std::collections::BTreeMap;
 use serde_json::Value;
+pub use plx_base::detail_parts::{DetailPart, DetailParts};
 
 /// The signed-in profile, in-memory for the UI (the Home profile chip reads this). Set by the boot
 /// gate (from the stored session) and on every profile switch, so it survives an offline boot.
@@ -969,15 +970,27 @@ impl PlaybackQuality {
 /// The persisted subtitle tones, lightest first. Like [`PlaybackQuality`] the spelling on disk is
 /// explicit: these strings are a file-format contract and must survive a variant rename.
 ///
-/// A ladder of GREYS rather than a colour wheel, because the job is brightness: over an HDR
+/// Mostly a ladder of GREYS rather than a colour wheel, because the job is brightness: over an HDR
 /// picture the panel maps graphics white far above where it sits in SDR, and the only thing that
-/// makes a caption comfortable there is less light. What each rung looks like is `ui::theme`'s
-/// (`subtitle_ink`); this type only names them.
+/// makes a caption comfortable there is less light. The one exception is a legibility colour,
+/// [`SubtitleTone::Yellow`] (a viewer asks for it for readability, discussion #1193). The greys
+/// are inks `ui::theme` tints a drawn caption with (`SUBTITLE_INKS`); a COLOUR rung has a text
+/// colour, [`SubtitleTone::text_rgb8`]: a synthesized text-subtitle header takes it as its primary
+/// colour (media cannot name `ui::theme`), and an authored ASS/SSA script takes it in the PrimaryColour of
+/// every pure-white style (`plx_media::player::ass_ink`), so a cue's own inline colours and a script's
+/// other-coloured styles are left alone, while the client's own drawn text takes the same colour from the matching
+/// `ui::theme::SUBTITLE_INKS` entry, which a test ties to it. Adding a colour is one variant, one
+/// `LADDER` rung, one arm of `text_rgb8` and that theme entry.
 #[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubtitleTone {
     #[default]
     #[serde(rename = "white")]
     White,
+    /// Added after the greys were persisted, so a build from before it reads `"yellow"` as a value
+    /// it cannot parse: the per-profile field falls back to the install's older value and the
+    /// install key to white (both are parsed softly), never a failed load.
+    #[serde(rename = "yellow")]
+    Yellow,
     #[serde(rename = "grey_85")]
     Silver,
     #[serde(rename = "grey_70")]
@@ -992,8 +1005,9 @@ pub enum SubtitleTone {
 
 impl SubtitleTone {
     /// Every rung, lightest first — the order the picker draws them in.
-    pub const LADDER: [SubtitleTone; 6] = [
+    pub const LADDER: [SubtitleTone; 7] = [
         SubtitleTone::White,
+        SubtitleTone::Yellow,
         SubtitleTone::Silver,
         SubtitleTone::LightGrey,
         SubtitleTone::Grey,
@@ -1006,6 +1020,7 @@ impl SubtitleTone {
     pub fn label(self) -> &'static str {
         match self {
             SubtitleTone::White => "White",
+            SubtitleTone::Yellow => "Yellow",
             SubtitleTone::Silver => "Silver",
             SubtitleTone::LightGrey => "Light gray",
             SubtitleTone::Grey => "Gray",
@@ -1022,6 +1037,21 @@ impl SubtitleTone {
 
     pub fn index(self) -> u8 {
         Self::LADDER.iter().position(|&t| t == self).unwrap_or(0) as u8
+    }
+
+    /// The colour this rung paints text in, as 8-bit sRGB, or `None` for white and the greys (which
+    /// only dim: `ui::theme::SUBTITLE_INKS` tints with them). The colour code media's header reads;
+    /// see the type's own doc for the theme entry it is tied to.
+    pub const fn text_rgb8(self) -> Option<[u8; 3]> {
+        match self {
+            SubtitleTone::Yellow => Some([0xff, 0xe6, 0x1a]),
+            SubtitleTone::White
+            | SubtitleTone::Silver
+            | SubtitleTone::LightGrey
+            | SubtitleTone::Grey
+            | SubtitleTone::DarkGrey
+            | SubtitleTone::Charcoal => None,
+        }
     }
 }
 
@@ -1232,12 +1262,13 @@ impl DeckPress {
     }
 }
 
-/// Which fact the details line under a focused poster carries (Settings > Libraries > Under
-/// posters > Details). plex's own enum, because plex does not name `ui`: `screens` maps it to the
-/// caption policy's `DetailsKind`. Absence, and any spelling this build does not know, is
-/// `YearLength`.
+/// **The retired single-choice ladder** the Details setting was before it became a set of parts
+/// (Under posters v3): kept only to READ an older profile's record and to WRITE the nearest rung
+/// beside the parts, so a build that predates the parts reads something sensible instead of losing
+/// the choice. plex's own enum, because plex does not name `ui`. Absence, and any spelling this
+/// build does not know, is `YearLength`.
 #[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UnderPostersDetails {
+pub enum UnderPostersLadder {
     /// "2019 · 2h 14m" (the default).
     #[default]
     #[serde(rename = "year_length")]
@@ -1255,48 +1286,152 @@ pub enum UnderPostersDetails {
     None,
 }
 
-impl UnderPostersDetails {
-    /// Every option, the order the picker lists them in.
-    pub const LADDER: [UnderPostersDetails; 5] = [
-        UnderPostersDetails::YearLength,
-        UnderPostersDetails::Genre,
-        UnderPostersDetails::Video,
-        UnderPostersDetails::AgeRatingScore,
-        UnderPostersDetails::None,
+impl UnderPostersLadder {
+    /// Every rung the old picker listed.
+    pub const LADDER: [UnderPostersLadder; 5] = [
+        UnderPostersLadder::YearLength,
+        UnderPostersLadder::Genre,
+        UnderPostersLadder::Video,
+        UnderPostersLadder::AgeRatingScore,
+        UnderPostersLadder::None,
     ];
 
-    /// An in-memory index back to an option — out of range is the default, for the reason
-    /// [`SubtitleTone::from_index`] gives: the ladder can grow or shrink.
-    pub fn from_index(i: u8) -> UnderPostersDetails {
-        Self::LADDER.get(i as usize).copied().unwrap_or_default()
+    /// **The movie parts an old rung stands for** (the migration): Year · Length, Genre, Video
+    /// quality, Age rating · Score, Nothing.
+    pub fn movie_parts(self) -> DetailParts {
+        match self {
+            UnderPostersLadder::YearLength => DetailParts::MOVIE_DEFAULT,
+            UnderPostersLadder::Genre => DetailParts::of(&[DetailPart::Genre]),
+            UnderPostersLadder::Video => DetailParts::of(&[DetailPart::VideoQuality]),
+            UnderPostersLadder::AgeRatingScore => DetailParts::of(&[DetailPart::AgeRating, DetailPart::Score]),
+            UnderPostersLadder::None => DetailParts::NONE,
+        }
     }
 
-    pub fn index(self) -> u8 {
-        Self::LADDER.iter().position(|&m| m == self).unwrap_or(0) as u8
+    /// **The TV show parts an old rung stands for**: the same, except that a show has no video
+    /// quality, so the rung that was never a show's own (a stored `video`, which the old picker
+    /// could not write for a show and a pre-split profile could hold for both) reads as the show's
+    /// default, Year · Seasons, exactly as the old `for_shows` did.
+    pub fn show_parts(self) -> DetailParts {
+        match self {
+            UnderPostersLadder::YearLength | UnderPostersLadder::Video => DetailParts::SHOW_DEFAULT,
+            other => other.movie_parts().for_shows(),
+        }
+    }
+
+    /// **The nearest rung to a set of parts**, written beside the parts for a build that predates
+    /// them: no parts is Nothing, otherwise the first rung (in the old ladder's order) that any
+    /// ticked part belongs to.
+    pub fn nearest(parts: DetailParts) -> UnderPostersLadder {
+        let has = |ps: &[DetailPart]| ps.iter().any(|p| parts.contains(*p));
+        if parts.is_empty() {
+            UnderPostersLadder::None
+        } else if has(&[DetailPart::Year, DetailPart::Length, DetailPart::Seasons]) {
+            UnderPostersLadder::YearLength
+        } else if has(&[DetailPart::Genre]) {
+            UnderPostersLadder::Genre
+        } else if has(&[DetailPart::VideoQuality]) {
+            UnderPostersLadder::Video
+        } else {
+            UnderPostersLadder::AgeRatingScore
+        }
     }
 }
 
 /// **What sits under the focused poster** — one setting for every poster grid and row (Library,
-/// Collections, Home, Search, Watchlist): whether the title shows, which fact the details line
-/// carries, and whether a library grid sorted by something other than Title or Random shows the
-/// value it is sorted by on one line under every poster (`sort_value`). Per profile, like
-/// [`DeckPress`]. The default is no title, the year and length, and the sort value On.
+/// Collections, Home, Search, Watchlist): whether the title shows, which facts the details line
+/// carries (a SET of parts per kind of title, [`DetailParts`]), and whether a library grid sorted by
+/// something other than Title or Random shows the value it is sorted by on one line under every
+/// poster (`sort_value`). Per profile, like [`DeckPress`]. The default is no title, the year and
+/// length of a movie and the year and seasons of a show, and the sort value On.
 ///
-/// Each field is soft-parsed on its own, so a spelling a later build wrote for `details` costs the
-/// details alone and never the title. `sort_value` is stored as its OFF state only (the key is
-/// absent while it is On), so a profile that never chose it, and one that persisted the retired
-/// `show_sort_info` key of the earlier sort-information switch (ignored, never written), reads On.
+/// **Stored** as `title`, the two part lists (`detail_parts` for movies, `show_detail_parts` for
+/// shows: arrays of [`DetailPart::name`]) and `sort_value_off`, plus the nearest old rung under the
+/// old keys `details` / `show_details` ([`UnderPostersLadder::nearest`]) so an older build still
+/// reads a choice. **Read**: a part list that is present wins (unknown names and parts a kind does
+/// not offer are dropped, more than [`DetailParts::MAX`] keep the first four); one that is absent is
+/// migrated from the old key ([`UnderPostersLadder::movie_parts`] / [`UnderPostersLadder::show_parts`]),
+/// and a show list absent beside the movie's old key is that key read for shows.
+///
+/// Each field is soft-parsed on its own, so a spelling a later build wrote for one costs that one
+/// alone and never the title. `sort_value` is stored as its OFF state only (the key is absent while
+/// it is On), so a profile that never chose it, and one that persisted the retired `show_sort_info`
+/// key of the earlier sort-information switch (ignored, never written), reads On.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-#[serde(default)]
+#[serde(from = "UnderPostersWire", into = "UnderPostersWire")]
 pub struct UnderPosters {
-    #[serde(deserialize_with = "de_soft_under_posters_title")]
     pub title: bool,
-    #[serde(deserialize_with = "de_soft_under_posters_details")]
-    pub details: UnderPostersDetails,
+    /// The parts of the details line under a MOVIE (and under a season or an episode, which have
+    /// always followed it), held to what a movie offers ([`DetailPart::MOVIE`]).
+    pub details: DetailParts,
+    /// The parts of the details line under a TV SHOW, held to what a show offers ([`DetailPart::SHOW`]).
+    pub show_details: DetailParts,
     /// A library grid sorted by something other than Title or Random shows the sort's value under
     /// every card (the Movies, TV Shows, Seasons and Episodes grids; the Library's `registry::sort_info`). On by default.
-    #[serde(rename = "sort_value_off", with = "sort_value_off", skip_serializing_if = "sort_value_off::is_on")]
     pub sort_value: bool,
+}
+
+/// What [`UnderPosters`] is read from and written as: each field soft-parsed on its own, and the
+/// fields a record may lack kept optional so absence can be told from a choice.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct UnderPostersWire {
+    #[serde(deserialize_with = "de_soft_under_posters_title")]
+    title: bool,
+    /// The old single choice (movies): read when `detail_parts` is absent, written as the nearest rung.
+    #[serde(deserialize_with = "de_soft_under_posters_ladder")]
+    details: UnderPostersLadder,
+    #[serde(deserialize_with = "de_soft_show_ladder", skip_serializing_if = "Option::is_none")]
+    show_details: Option<UnderPostersLadder>,
+    #[serde(deserialize_with = "de_soft_parts", skip_serializing_if = "Option::is_none")]
+    detail_parts: Option<Vec<String>>,
+    #[serde(deserialize_with = "de_soft_parts", skip_serializing_if = "Option::is_none")]
+    show_detail_parts: Option<Vec<String>>,
+    #[serde(rename = "sort_value_off", with = "sort_value_off", skip_serializing_if = "sort_value_off::is_on")]
+    sort_value: bool,
+}
+
+impl Default for UnderPostersWire {
+    fn default() -> Self {
+        Self { title: false, details: UnderPostersLadder::default(), show_details: None, detail_parts: None, show_detail_parts: None, sort_value: true }
+    }
+}
+
+/// The parts a stored list names: unknown spellings are dropped.
+fn parts_named(names: &[String]) -> DetailParts {
+    DetailParts::of(&names.iter().filter_map(|n| DetailPart::from_name(n)).collect::<Vec<_>>())
+}
+
+fn names_of(parts: DetailParts) -> Vec<String> {
+    parts.iter().map(|p| p.name().to_owned()).collect()
+}
+
+impl From<UnderPostersWire> for UnderPosters {
+    fn from(w: UnderPostersWire) -> Self {
+        let details = match &w.detail_parts {
+            Some(names) => parts_named(names).for_movies(),
+            None => w.details.movie_parts(),
+        };
+        let show_details = match (&w.show_detail_parts, w.show_details) {
+            (Some(names), _) => parts_named(names).for_shows(),
+            (None, Some(rung)) => rung.show_parts(),
+            (None, None) => w.details.show_parts(),
+        };
+        UnderPosters { title: w.title, details, show_details, sort_value: w.sort_value }
+    }
+}
+
+impl From<UnderPosters> for UnderPostersWire {
+    fn from(v: UnderPosters) -> Self {
+        UnderPostersWire {
+            title: v.title,
+            details: UnderPostersLadder::nearest(v.details),
+            show_details: Some(UnderPostersLadder::nearest(v.show_details)),
+            detail_parts: Some(names_of(v.details)),
+            show_detail_parts: Some(names_of(v.show_details)),
+            sort_value: v.sort_value,
+        }
+    }
 }
 
 impl Default for UnderPosters {
@@ -1323,24 +1458,45 @@ fn de_soft_under_posters_title<'de, D: Deserializer<'de>>(d: D) -> Result<bool, 
     Ok(v.as_bool().unwrap_or(false))
 }
 
-fn de_soft_under_posters_details<'de, D: Deserializer<'de>>(d: D) -> Result<UnderPostersDetails, D::Error> {
-    let Ok(v) = Value::deserialize(d) else { return Ok(UnderPostersDetails::default()) };
-    Ok(serde_json::from_value::<UnderPostersDetails>(v).unwrap_or_default())
+fn de_soft_under_posters_ladder<'de, D: Deserializer<'de>>(d: D) -> Result<UnderPostersLadder, D::Error> {
+    let Ok(v) = Value::deserialize(d) else { return Ok(UnderPostersLadder::default()) };
+    Ok(serde_json::from_value::<UnderPostersLadder>(v).unwrap_or_default())
+}
+
+/// `show_details`: a spelling this build knows is a choice, anything else reads as absent, so the
+/// movie value seeds it.
+fn de_soft_show_ladder<'de, D: Deserializer<'de>>(d: D) -> Result<Option<UnderPostersLadder>, D::Error> {
+    let Ok(v) = Value::deserialize(d) else { return Ok(None) };
+    Ok(serde_json::from_value::<UnderPostersLadder>(v).ok())
+}
+
+/// A part list: an array reads as the names in it (a non-string entry is skipped), anything else
+/// as absent, so the old key stands in.
+fn de_soft_parts<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    let Ok(Value::Array(items)) = Value::deserialize(d) else { return Ok(None) };
+    Ok(Some(items.into_iter().filter_map(|i| i.as_str().map(str::to_owned)).collect()))
 }
 
 impl UnderPosters {
     /// The defaults, as a `const` for callers that compare against them.
-    pub const DEFAULT: UnderPosters = UnderPosters { title: false, details: UnderPostersDetails::YearLength, sort_value: true };
+    pub const DEFAULT: UnderPosters =
+        UnderPosters { title: false, details: DetailParts::MOVIE_DEFAULT, show_details: DetailParts::SHOW_DEFAULT, sort_value: true };
 
-    /// One byte for the live cell: title in bit 0, details in bits 1-3, "sort value Off" in bit 4
-    /// (so a zero byte is the default's On).
-    pub fn pack(self) -> u8 {
-        u8::from(self.title) | (self.details.index() << 1) | (u8::from(!self.sort_value) << 4)
+    /// Two bytes for the live cell: title in bit 0, "sort value Off" in bit 1, the movie parts in
+    /// bits 2-8 and the TV show parts in bits 9-15 (one bit per [`DetailPart`]).
+    pub const fn pack(self) -> u16 {
+        self.title as u16 | ((!self.sort_value as u16) << 1) | ((self.details.bits() as u16) << 2) | ((self.show_details.bits() as u16) << 9)
     }
 
-    /// The inverse of [`UnderPosters::pack`]; an out-of-range details index is the default.
-    pub fn unpack(b: u8) -> UnderPosters {
-        UnderPosters { title: b & 1 != 0, details: UnderPostersDetails::from_index((b >> 1) & 0b111), sort_value: b & 16 == 0 }
+    /// The inverse of [`UnderPosters::pack`]; each side is held to what its kind offers and to the
+    /// maximum ([`DetailParts::kept`]).
+    pub fn unpack(b: u16) -> UnderPosters {
+        UnderPosters {
+            title: b & 1 != 0,
+            sort_value: b & 2 == 0,
+            details: DetailParts::from_bits(((b >> 2) & 0x7F) as u8).for_movies(),
+            show_details: DetailParts::from_bits(((b >> 9) & 0x7F) as u8).for_shows(),
+        }
     }
 }
 
@@ -2076,8 +2232,22 @@ pub struct LibraryViews {
     pub extensions: OpaqueExtensions,
 }
 
-/// Everything one person chose in one library's view: the section, and what the Library screen's
-/// toolbar changed about it.
+/// A page left open above the library grid.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LibraryPage {
+    Collections,
+    Recommended,
+    #[default]
+    #[serde(other)]
+    Grid,
+}
+
+impl LibraryPage {
+    fn is_grid(&self) -> bool { *self == Self::Grid }
+}
+
+/// Everything one person chose in one library's view: the section, its open page and toolbar choices.
 ///
 /// `machine_id`, `key`, `sort` and `desc` are the entry's ORIGINAL fields, always written, so an
 /// older build reads the sort back from a file this one wrote; every field added since is omitted
@@ -2117,6 +2287,8 @@ pub struct LibraryView {
     /// The direction of `listing_sort`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub listing_desc: bool,
+    #[serde(skip_serializing_if = "LibraryPage::is_grid")]
+    pub page: LibraryPage,
     #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
     pub extensions: OpaqueExtensions,
 }
@@ -2141,6 +2313,7 @@ impl LibraryView {
     pub fn is_default(&self) -> bool {
         self.sort.is_empty() && !self.desc && !self.unwatched && self.genre.is_empty()
             && self.listing.is_empty() && self.listing_sort.is_empty() && !self.listing_desc
+            && self.page.is_grid()
             && self.extensions.is_empty()
     }
     /// This view with every field a record may not carry dropped back to its default: a sort

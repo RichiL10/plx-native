@@ -35,21 +35,20 @@ pub(crate) use plx_screens::player::input::{
 pub(crate) use plx_screens::registry::RepeatGate;
 
 
+/// The foreground restore of a paused film still owes its re-pause: the session's readout holds it
+/// (`ReadoutEvent::ResumePending`, closed with the preroll).
 #[inline]
-pub(crate) fn resume_pend() -> bool {
-    plx_media::player::TX.resume_pend.load(Relaxed)
+#[cfg(feature = "play-feed")]
+pub(crate) fn resume_pend(ps: &plx_media::route::PlaybackSession) -> bool {
+    ps.readout().resume_pend()
 }
 #[inline]
-pub(crate) fn set_resume_pend(v: bool) {
-    plx_media::player::TX.resume_pend.store(v, Relaxed)
+pub(crate) fn dur(ps: &plx_media::route::PlaybackSession) -> Option<i64> {
+    plx_media::player::duration_ns(ps)
 }
 #[inline]
-pub(crate) fn dur() -> i64 {
-    plx_media::player::duration_ns()
-}
-#[inline]
-pub(crate) fn playpos() -> i64 {
-    plx_media::player::playpos_ns()
+pub(crate) fn playpos(ps: &plx_media::route::PlaybackSession) -> Option<i64> {
+    plx_media::player::playpos_ns(ps)
 }
 /// The playhead the user INTENDED, which is not always the one being published. While a seek is
 /// still resolving (request → reopen → prime → Play) `playpos()` keeps reporting the PRE-seek spot,
@@ -67,31 +66,36 @@ pub(crate) fn intended_pos(ps: &plx_media::route::PlaybackSession) -> i64 {
     plx_media::player::intended_pos_ns(ps)
 }
 #[inline]
-pub(crate) fn frames() -> i32 {
-    plx_media::player::frames()
+#[cfg(feature = "play-feed")]
+pub(crate) fn frames(ps: &plx_media::route::PlaybackSession) -> Option<i32> {
+    plx_media::player::frames(ps)
 }
 #[inline]
-pub(crate) fn seek_pending() -> i64 {
-    plx_media::player::seek_pending()
+#[cfg(feature = "play-feed")]
+pub(crate) fn seek_pending(ps: &plx_media::route::PlaybackSession) -> Option<i64> {
+    plx_media::player::seek_pending(ps)
 }
 #[inline]
-pub(crate) fn request_seek(x: i64) {
-    plx_media::player::request_seek(x)
+pub(crate) fn request_seek(ps: &mut plx_media::route::PlaybackSession,
+    pa: &mut plx_media::player::adapter::PlayerAdapter, x: i64) {
+    let _ = pa.request_seek(ps, x);
 }
 /// Commit a scrub to `target` and clear the preview. This is a bare seek: if the film is PAUSED
 /// the media layer keeps it logically paused — the pump opens the bounded seek-preroll feed
 /// override when it arms the seek, lets the landed frame decode with the transport still saying
 /// Paused, and re-pauses on the landing (its `settle_paused_seek`), so no
 /// caller has to know about the gate.
-pub(crate) fn commit_seek(target: i64) {
+pub(crate) fn commit_seek(ps: &mut plx_media::route::PlaybackSession,
+    pa: &mut plx_media::player::adapter::PlayerAdapter, target: i64) {
     plx_telemetry::diag::event(plx_telemetry::diag::schema::DiagEvent::FeatureUsed {
         feature: plx_telemetry::diag::schema::Feature::Seek,
     });
-    request_seek(target);
+    request_seek(ps, pa, target);
 }
 #[inline]
-pub(crate) fn is_started() -> bool {
-    plx_media::player::is_started()
+#[cfg(feature = "play-feed")]
+pub(crate) fn is_started(ps: &plx_media::route::PlaybackSession) -> Option<bool> {
+    plx_media::player::is_started(ps)
 }
 
 // ---- the route vocabulary, and the pure questions asked ABOUT a route -------------------------
@@ -111,6 +115,9 @@ pub(crate) fn apply_more_action(ps: &mut plx_media::route::PlaybackSession, pa: 
         // running stream. Not deferred either: `route::set_quality` re-asks the routing question
         // for the playback on screen and reloads only when the answer changed.
         plx_appkit::more_menu::Action::SetQuality(q) => {
+            if plx_media::player::server_stop_applies(ps) {
+                return;
+            }
             // A terminal Engine never reaches pump's pending-retranscode arm, and a `/decision`
             // refusal has no Engine at all.  Persist the pick first, then make a fresh playback
             // request at the same user-visible position.  Selecting the already-active rung is
@@ -123,15 +130,27 @@ pub(crate) fn apply_more_action(ps: &mut plx_media::route::PlaybackSession, pa: 
                 plx_media::route::set_quality(ps, q);
             }
         }
-        // A playback speed: a reload at the viewer's position at the new speed
-        // (`player::set_play_rate`). Picking the current speed does nothing.
+        // A URI speed pick re-resolves the same source for a Feed-capable executor. The common
+        // route request owns its new bounded episode; missing clock or pause evidence refuses
+        // the edit before replacing anything. Feed keeps its in-place rate-reload path.
         plx_appkit::more_menu::Action::SetSpeed(r) => {
-            plx_media::player::set_play_rate(ps, r);
+            if ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri) {
+                if plx_media::player::speed_offer(ps).contains(&r) {
+                    let position = plx_media::player::intended_pos_known_ns(ps);
+                    let paused = pa.backend_viewer_paused();
+                    let _ = plx_media::route::request_viewer_reconfigure(ps, bridge.metadata_mut(),
+                        plx_media::route::ViewerReconfigure::Speed(r), position, paused);
+                }
+            } else {
+                pa.set_play_rate(ps, r);
+            }
         }
         // Lab builds only. Nothing about playback changes: the snapshot is taken and the toast
         // reports, over whatever the player is doing.
-        plx_appkit::more_menu::Action::SendDiagnostics => crate::lab::request_upload("menu", ps),
-        plx_appkit::more_menu::Action::None => {}
+        plx_appkit::more_menu::Action::SendDiagnostics => crate::lab::request_upload("menu", ps, pa),
+        // A folded row is a HUD command, and the overlay asks for it as `PlayerReq::Command` (the one performer,
+        // `perform_hud_command`), never as `PlayerReq::More`.
+        plx_appkit::more_menu::Action::Hud(_) | plx_appkit::more_menu::Action::None => {}
     }
 }
 
@@ -156,6 +175,9 @@ pub(crate) fn retry_failed_playback(
     // URL/dev-trigger playback has no Plex descriptor.  Check BEFORE teardown: extinguishing its
     // Error Engine and only then discovering it cannot be rebuilt would replace an actionable
     // read-out with an idle black frame.
+    if plx_media::player::server_stop_applies(ps) {
+        return false;
+    }
     if !plx_media::route::can_retry_current_play(ps) {
         log("playback retry: current source has no reusable Plex request");
         return false;
@@ -167,7 +189,9 @@ pub(crate) fn retry_failed_playback(
     let resume_ns = intended_pos(ps)
         .max(plx_media::route::unpresented_resume_ns(ps))
         .max(0);
-    plx_media::player::stop_bufferfeed(ps, pa);
+    if !plx_media::player::stop_for_replacement(ps, pa) {
+        return false;
+    }
     if plx_media::route::retry_current_play(ps, meta, resume_ns, direct_play, origin) {
         plx_machine::idle::invalidate();
         true
@@ -194,6 +218,9 @@ pub(crate) fn play_automatically(
     meta: &mut plx_data::stores::metadata::MetadataStore,
 ) -> bool {
     use plx_plex::plex::session::{DirectPlayMode, DirectPlayModePref};
+    if plx_media::player::server_stop_applies(ps) {
+        return false;
+    }
     plx_media::route::choose::<DirectPlayModePref>(DirectPlayMode::Auto, plx_media::route::How::Optimistic(None));
     retry_failed_playback(ps, pa, meta, Some(DirectPlayMode::Auto), AttemptOrigin::UserRetry)
 }
@@ -250,7 +277,7 @@ pub(crate) fn enter_player(
         .top_page()
         .map(|e| matches!(e.arg, AppArg::Player))
         .unwrap_or(false)
-        || matches!(pages.nav.tabs.stack.pending_dest(), Some(AppArg::Player));
+        || super::bridge::player_arriving(pages);
     if already_up {
         return;
     }
@@ -367,10 +394,11 @@ impl PlaybackResources for LivePlaybackResources {
         pa: &mut plx_media::player::adapter::PlayerAdapter, resume_ns: i64) -> bool {
         // A resolve in flight means the route statics are NOT installed yet. Applying the
         // resume now would read a stale/empty TSESSION, so `begin_resume` would take its
-        // DIRECT-PLAY branch and arm_seek() a transcode — and pump.rs's feed gate requires
-        // `seek_to_ns < 0`, so that stray armed seek blocks feeding forever: no frames, no
+        // DIRECT-PLAY branch and arm the open (`ArmOpen`) of a transcode — the demuxer's open
+        // target, which the feed reads as a seek waiting to be re-anchored, so that stray armed
+        // seek blocks feeding forever: no frames, no
         // ACB bind, timeline frozen at the resume point. (Exactly what broke
-        // transcode_av1_no_dp_audio. Direct-play never noticed because arm_seek is what the
+        // transcode_av1_no_dp_audio. Direct-play never noticed because arming the open is what the
         // correct branch does anyway. That item is a transcode only where the codec table lists
         // no AV1 decoder, which the dev set does not; on a set that does, it direct-streams video.)
         // Defer it to `pump_play`, after apply_plan.
@@ -381,7 +409,7 @@ impl PlaybackResources for LivePlaybackResources {
         let resume = if pending || resume_ns <= 0 {
             plx_media::player::ResumeStart::Settled(plx_media::player::ResumeOutcome::Prepared)
         } else {
-            plx_media::player::begin_resume(ps, resume_ns)
+            plx_media::player::begin_resume(ps, pa, resume_ns)
         };
         let resume_prepared = matches!(
             resume,
@@ -401,7 +429,7 @@ impl PlaybackResources for LivePlaybackResources {
         } else if matches!(resume, plx_media::player::ResumeStart::Pending) {
             true
         } else if resume_prepared {
-            plx_media::player::start_bufferfeed(ps, pa)
+            plx_media::player::start_playback(ps, pa)
         } else {
             false
         }
@@ -430,7 +458,7 @@ pub(super) fn start_playback_with<R: PlaybackResources>(
     // already Player, and the exit paths leave the player entirely — so leaving a movie
     // with the Subtitles button focused used to carry `focus == 1` into the next one,
     // where the first OK opened the track menu instead of pausing. Unconditional, like the
-    // `set_paused`/`set_hud` below it: the HUD that is about to be drawn belongs to THIS
+    // `commit_paused`/`set_hud` below it: the HUD that is about to be drawn belongs to THIS
     // attempt either way.
     // A NEW session starts on the scrubber with its transport pinned for `hud_ms`, and both
     // halves of that are now the INSTANCE's: a fresh mount is built at `HudState::IDLE` (which is
@@ -445,14 +473,23 @@ pub(super) fn start_playback_with<R: PlaybackResources>(
     // resolve above, so a load longer than the 4.5 s linger expired the HUD before it was ever
     // drawn and the user got a blank screen instead of a transport.
     bridge.seed_player_hud(hud_ms);
+    // An open section goes with the old film; the engine is on one of its stops, so it is told where the reset put
+    // the cursor (`reseat_player_focus`, the write-then-reseat rule every app-side `hud.nav` write follows).
+    let mut sections_were_open = false;
     if let Some(player) = super::bridge::player_mut(pages) {
+        sections_were_open = player.hud.sections.any();
         player.hud = HudState::IDLE;
         player.scrub = Scrub::IDLE;
         player.up_next.reset();
+        player.row.drop_strip();
         player.hud.extend(clock::now(), hud_ms);
         player.publish();
     }
-    set_paused(false);
+    if sections_were_open {
+        super::bridge::reseat_player_focus(pages);
+    }
+    #[cfg(feature = "play-feed")]
+    plx_media::player::commit_paused(ps, pa, false);
     entering
 }
 
@@ -468,7 +505,7 @@ pub(crate) fn request_loaded_hero(ps: &mut plx_media::route::PlaybackSession, me
         request_episode(ps, meta, &d, &ep, None).then(|| plx_data::metadata::resume_ns(ep.resume_ms, ep.dur_ms))
     } else {
         plx_media::route::request_play(ps, meta, start_caps(), plx_media::route::item_sid(d.sid), &d.rk, &d.part,
-            &d.vcodec, &d.acodec, &d.title, "", None)
+            &d.vcodec, &d.acodec, &d.title, "", None, d.episodes_show_rk())
             .then(|| plx_data::metadata::resume_ns(d.resume_ms, d.dur_ms))
     }
 }
@@ -483,7 +520,7 @@ pub(crate) fn request_loaded_episode(ps: &mut plx_media::route::PlaybackSession,
 fn request_episode(ps: &mut plx_media::route::PlaybackSession, meta: &mut plx_data::stores::metadata::MetadataStore, d: &plx_data::metadata::Detail, ep: &plx_data::metadata::Episode,
     version: Option<plx_plex::plex::MediaId>) -> bool {
     meta.run(plx_data::stores::metadata::MetadataCmd::SetNowPlaying(Some(plx_data::metadata::NowPlaying {
-        is_episode: true, is_real_episode: true, title: d.title.clone(), ep_title: ep.title.clone(),
+        is_episode: true, is_real_episode: true, is_movie: false, title: d.title.clone(), ep_title: ep.title.clone(),
         season: ep.season, index: ep.index, summary: ep.summary.clone(),
         year: ep.aired.get(..4).and_then(|s| s.parse().ok()).unwrap_or(0),
         dur_ms: ep.dur_ms, rating: ep.rating.clone(), thumb: ep.thumb.clone(), detail_rk: d.rk.clone(),
@@ -491,7 +528,7 @@ fn request_episode(ps: &mut plx_media::route::PlaybackSession, meta: &mut plx_da
     let title = if ep.title.is_empty() { &d.title } else { &ep.title };
     let context = plx_ui::fmt::episode_context(&d.title, ep.season, ep.index);
     plx_media::route::request_play(ps, meta, start_caps(), plx_media::route::item_sid(d.sid), &ep.rk, &ep.part,
-        &ep.vcodec, &ep.acodec, title, &context, version)
+        &ep.vcodec, &ep.acodec, title, &context, version, d.episodes_show_rk())
 }
 
 /// Leaving playback (Stop / BACK / EOS / Info's jump-to-detail): retire every in-player panel.
@@ -509,26 +546,80 @@ pub(crate) fn close_player_overlays(pages: &mut plx_ui::dispatch::Dispatcher<sup
     crate::app::diagnostics::close(); // a diagnostics panel must not survive into the next session
 }
 
-/// **The Info card's tvOS press, committed on the spring-back.** The card's own OK arm cannot
-/// perform this: `InfoAction` reaches a detail page or a seek, which needs the route, the trail and
-/// the player adapter, and — the reason it is DEFERRED at all — the dip has to be on screen
-/// before the card goes away. So the surface arms `PlayerReq::ArmInfoPress`, the loop's press
-/// machine holds the frame, and this reads the decision back out of the panel that is still up.
-pub(crate) unsafe fn commit_info_press(
-    player: &mut plx_media::player::machine::Player,
+#[cfg(feature = "play-uri")]
+fn reconfigure_uri_audio(ps: &mut plx_media::route::PlaybackSession,
     pa: &mut plx_media::player::adapter::PlayerAdapter,
-    repause_at: &mut i64,
-    refresh_hubs: &mut bool,
-    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
-    bridge: &mut super::bridge::Bridge,
-) {
-    let Some(action) = super::bridge::player_overlay_mut(pages)
-        .and_then(|o| o.info_press_action(bridge.metadata_view()))
-    else {
-        return;
-    };
-    close_player_overlays(pages);
-    apply_info_action(player, pa, repause_at, action, refresh_hubs, pages, bridge);
+    meta: &mut plx_data::stores::metadata::MetadataStore, sid: i64,
+    memo: Option<plx_plex::plex::session::prefs::AudioMemo>) -> bool {
+    let position = plx_media::player::intended_pos_known_ns(ps);
+    let paused = pa.backend_viewer_paused();
+    let accepted = plx_media::route::request_viewer_reconfigure(ps, meta,
+        plx_media::route::ViewerReconfigure::SourceAudio(sid), position, paused);
+    if accepted {
+        pa.cancel_uri_interactive_picks();
+        if let Some(memo) = memo { plx_media::route::remember_accepted_source_audio(ps, memo); }
+    }
+    accepted
+}
+
+#[cfg(feature = "play-uri")]
+fn reconfigure_uri_subtitle(ps: &mut plx_media::route::PlaybackSession,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    meta: &mut plx_data::stores::metadata::MetadataStore, sid: i64,
+    mode: plx_media::route::SubMode, forced_lang: Option<String>,
+    memo: Option<plx_plex::plex::session::prefs::SubtitleMemo>) -> bool {
+    let position = plx_media::player::intended_pos_known_ns(ps);
+    let paused = pa.backend_viewer_paused();
+    let accepted = plx_media::route::request_viewer_reconfigure(ps, meta,
+        plx_media::route::ViewerReconfigure::SourceSubtitle { sid, mode, forced_lang },
+        position, paused);
+    if accepted {
+        pa.cancel_uri_interactive_picks();
+        if let Some(memo) = memo { plx_media::route::remember_accepted_source_subtitle(ps, memo); }
+    }
+    accepted
+}
+
+/// A delivered URI native SelectTrack refusal keeps its exact command and original menu choice
+/// in the adapter. The app has the metadata store and can submit that choice through the same
+/// viewer re-resolve door used by a source track absent from the native map.
+#[cfg(feature = "play-uri")]
+pub(crate) fn drain_uri_track_fallbacks(ps: &mut plx_media::route::PlaybackSession,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    meta: &mut plx_data::stores::metadata::MetadataStore) {
+    use plx_media::player::adapter::UriTrackFallback;
+    let (mut audio, mut subtitle) = (None, None);
+    while let Some(fallback) = pa.take_uri_track_fallback() {
+        match fallback {
+            UriTrackFallback::Audio { audio: selected, memo } =>
+                audio = Some((selected.sid, memo)),
+            UriTrackFallback::Subtitle { stream_id, memo } =>
+                subtitle = Some((stream_id, memo)),
+        }
+    }
+    match (audio, subtitle) {
+        (Some((audio_sid, audio_memo)), Some((subtitle_sid, subtitle_memo))) => {
+            let position = plx_media::player::intended_pos_known_ns(ps);
+            let paused = pa.backend_viewer_paused();
+            if plx_media::route::request_viewer_reconfigure(ps, meta,
+                plx_media::route::ViewerReconfigure::SourceTracks {
+                    audio_sid, subtitle_sid }, position, paused) {
+                pa.cancel_uri_interactive_picks();
+                if let Some(memo) = audio_memo {
+                    plx_media::route::remember_accepted_source_audio(ps, memo);
+                }
+                if let Some(memo) = subtitle_memo {
+                    plx_media::route::remember_accepted_source_subtitle(ps, memo);
+                }
+            }
+        }
+        (Some((sid, memo)), None) => { let _ = reconfigure_uri_audio(ps, pa, meta, sid, memo); }
+        (None, Some((sid, memo))) => {
+            let _ = reconfigure_uri_subtitle(ps, pa, meta, sid,
+                plx_media::route::SubMode::Track, None, memo);
+        }
+        (None, None) => {}
+    }
 }
 
 /// **Perform the track menu's pick.**
@@ -554,24 +645,68 @@ pub(crate) unsafe fn commit_info_press(
 /// writes nothing.
 pub(crate) fn commit_track(
     ps: &mut plx_media::route::PlaybackSession,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    meta: &mut plx_data::stores::metadata::MetadataStore,
     commit: plx_appkit::track_menu::TrackCommit,
 ) {
     use plx_appkit::track_menu::TrackCommit;
     match commit {
         TrackCommit::Audio { carried, memo } => {
-            plx_media::route::commit_audio_pick(ps, carried, memo);
+            #[cfg(feature = "play-uri")]
+            if ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri) {
+                if pa.uri_maps_track(ps, plx_playback_contract::TrackKind::Audio,
+                    carried.sid) == Some(false)
+                    || !pa.commit_audio_track(ps, carried.clone(), memo.clone()) {
+                    let _ = reconfigure_uri_audio(ps, pa, meta, carried.sid, memo);
+                }
+                return;
+            }
+            pa.commit_audio_track(ps, carried, memo);
         }
-        TrackCommit::AudioEnhancement(a) => plx_media::player::request_audio_enhancement(ps, a),
+        TrackCommit::AudioEnhancement(a) => {
+            if ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri) {
+                if plx_media::route::audio_enhancements_offered_live(ps) {
+                    let position = plx_media::player::intended_pos_known_ns(ps);
+                    let paused = pa.backend_viewer_paused();
+                    let _ = plx_media::route::request_viewer_reconfigure(ps, meta,
+                        plx_media::route::ViewerReconfigure::Audio(a), position, paused);
+                }
+            } else {
+                pa.commit_audio_enhancement(ps, a);
+            }
+        }
         // The route commits the pick and performs the sidecar half of it too
         // (`route::commit_subtitle_and_sidecar`): the sidecar policy lives beside the track memory's.
         TrackCommit::Subtitle { render_ordinal, stream_id, sidecar_key, sidecar_codec, memo } => {
-            plx_media::route::commit_subtitle_and_sidecar(ps, render_ordinal, stream_id, sidecar_key, sidecar_codec, memo);
+            #[cfg(feature = "play-uri")]
+            if ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri) {
+                if render_ordinal < 0 || sidecar_key.is_some()
+                    || pa.uri_maps_track(ps, plx_playback_contract::TrackKind::Subtitle,
+                        stream_id) == Some(false)
+                    || !pa.commit_subtitle_track(ps, render_ordinal, stream_id,
+                        sidecar_key.clone(), sidecar_codec.clone(), memo.clone()) {
+                    let mode = if stream_id == 0 { plx_media::route::SubMode::Off }
+                        else { plx_media::route::SubMode::Track };
+                    let _ = reconfigure_uri_subtitle(ps, pa, meta, stream_id, mode, None, memo);
+                }
+                return;
+            }
+            pa.commit_subtitle_track(ps, render_ordinal, stream_id, sidecar_key, sidecar_codec, memo);
         }
         // Forced only (FO): the panel matched the forced track for the playing audio (or nothing),
         // the route holds the mode and remembers `ForcedOnly { lang }` when it changed, and drops
         // any sidecar (`route::commit_forced_only_and_sidecar`).
         TrackCommit::SubtitleForcedOnly { render_ordinal, stream_id, lang, changed } => {
-            plx_media::route::commit_forced_only_and_sidecar(ps, render_ordinal, stream_id, &lang, changed);
+            #[cfg(feature = "play-uri")]
+            if ps.attempt_view().backend() == Some(plx_media::player::attempt_view::Backend::Uri) {
+                let memo = changed.then(||
+                    plx_plex::plex::session::prefs::SubtitleMemo::ForcedOnly {
+                        lang: lang.clone() });
+                let _ = reconfigure_uri_subtitle(ps, pa, meta, stream_id,
+                    plx_media::route::SubMode::ForcedOnly, Some(lang), memo);
+                return;
+            }
+            pa.commit_forced_only_track(ps, render_ordinal, stream_id, &lang, changed);
         }
         TrackCommit::SubtitleTone(tone) => plx_media::player::set_subtitle_tone(tone),
         // live first, persisted after, nothing republished on completion (`route::select_subtitle_size`)
@@ -582,6 +717,24 @@ pub(crate) fn commit_track(
             plx_media::route::persist_subtitle_offset(ps, offset);
         }
     }
+}
+
+#[derive(Default)]
+pub(crate) struct PlayerRequestOutcome {
+    pub slot_refresh: bool,
+    pub exiting: bool,
+    pub back_cursor: Option<(super::input::BackCursorTarget, plx_screens::registry::BackCursorChange)>,
+}
+
+pub(crate) fn back_cursor_target(pages: &plx_ui::dispatch::Dispatcher<super::bridge::AppHost>)
+    -> Option<super::input::BackCursorTarget>
+{
+    if pages.nav.suspended || pages.surface_up() {
+        return None;
+    }
+    super::bridge::player(pages)?;
+    let instance = pages.nav.top_page()?.inst.as_ref()?.id;
+    Some((plx_machine::machine::MachineId::Instance(instance), plx_media::route::playback_trace_generation()))
 }
 
 /// **Perform what a player overlay decided** (§14): the panel owns its own state and its own
@@ -600,10 +753,61 @@ pub(crate) fn player_requests(
     bridge: &mut super::bridge::Bridge,
     ok_armed: &mut bool,
     press: &mut plx_ui::press::Press,
-) {
+) -> PlayerRequestOutcome {
     use plx_screens::registry::PlayerReq;
+    let mut performed = PlayerRequestOutcome::default();
+    let cursor_target = back_cursor_target(pages);
+    // Accepted user intent always wins the frame, even if its terminal effect was queued later.
+    let auto_retired = reqs.iter().any(|r| matches!(r, PlayerReq::Exit | PlayerReq::CancelAutoSkip(_)));
+    let auto_blocked = reqs.iter().any(|r| matches!(r, PlayerReq::Exit | PlayerReq::SeekTo(_)
+        | PlayerReq::Transport(_) | PlayerReq::Command(_) | PlayerReq::ArmControlRow | PlayerReq::StandIn | PlayerReq::CancelAutoSkip(_)));
     for req in reqs {
         match req {
+            PlayerReq::BackCursor { owner, playback, change } => {
+                if Some((owner, playback)) == cursor_target {
+                    performed.back_cursor = Some(((owner, playback), change));
+                }
+            }
+            PlayerReq::CancelAutoSkip(id) => {
+                bridge.publish_marker_preferences(now);
+                if bridge.marker_preferences().scope == id.scope && plx_media::route::playback_trace_generation() == id.playback
+                    && super::bridge::player(pages).is_some_and(|screen| screen.auto_skip_entry() == id.entry) {
+                    bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::MarkSkipped(id.marker));
+                    performed.slot_refresh = true;
+                }
+            }
+            PlayerReq::AutoSkip { id, reply } => {
+                use plx_appkit::skip_policy::OfferOutcome;
+                let mut outcome = OfferOutcome::Retired;
+                bridge.publish_marker_preferences(now);
+                let prefs = bridge.marker_preferences();
+                let active = bridge.metadata_view().active_marker(plx_data::metadata::Playhead {
+                    playing: true,
+                    pos_ns: plx_media::player::observed_position_ns(&player.session).unwrap_or(0),
+                    dur_ns: plx_media::player::observed_duration_ns(&player.session).unwrap_or(0) });
+                let ended = plx_media::player::ended(&player.session) == Some(true);
+                let identity_current = prefs.scope == id.scope
+                    && id.playback == plx_media::route::playback_trace_generation()
+                    && prefs.mode(id.marker.kind) == plx_plex::plex::session::MarkerSkipMode::Automatic
+                    && !player.session.finished && !ended && !plx_media::route::play_pending()
+                    && active == Some(id.marker);
+                if identity_current && !auto_retired { outcome = OfferOutcome::Deferred; }
+                if !auto_blocked && !pages.surface_up() && prefs.scope == id.scope
+                    && prefs.mode(id.marker.kind) == plx_plex::plex::session::MarkerSkipMode::Automatic
+                    && id.playback == plx_media::route::playback_trace_generation() && !player.session.finished
+                    && !ended && !plx_media::route::play_pending()
+                    && !super::lifecycle::viewer_paused_for(&player.session, pa) && !plx_media::player::loading(&player.session)
+                    && plx_media::player::seek_pending(&player.session).is_none() && active == Some(id.marker)
+                    && plx_media::player::is_playing(&player.session)
+                    && super::bridge::player(pages).is_some_and(|screen| screen.accepts_auto_skip(id)) {
+                    perform_skip_prompt(player, pa, repause_at, plx_appkit::skip_pill::prompt_for(id.marker), refresh_hubs, pages, bridge);
+                    performed.slot_refresh = true;
+                    outcome = OfferOutcome::Applied;
+                }
+                pages.emit(plx_machine::machine::MachineId::Nav, plx_machine::machine::Fx::Deliver(reply,
+                    plx_machine::machine::Delivery::Screen(plx_ui::screen::ScreenEvent::App(
+                        plx_screens::registry::AppMsg::AutoSkipResolved { id, outcome }))));
+            }
             PlayerReq::RetryPlayback => {
                 retry_failed_playback(&mut player.session, pa, bridge.metadata_mut(), None, AttemptOrigin::UserRetry);
             }
@@ -623,37 +827,25 @@ pub(crate) fn player_requests(
                     player.publish();
                 }
             }
-            PlayerReq::FocusTabs => {
-                if let Some(player) = super::bridge::player_mut(pages) {
-                    player.hud.nav.focus = plx_appkit::player_hud::geometry::GROUP_TABS;
-                }
-                super::bridge::reseat_player_focus(pages);
-            }
             // The fall-through a surface cannot perform (`screens::player::overlay`'s module doc):
             // the same toggle the bare transport reaches, with the panel left untouched.
-            PlayerReq::Transport(play) => apply_transport(pa, play, now, pages),
-            PlayerReq::SeekTo(ns) => apply_seek_to(pa, ns),
+            PlayerReq::Transport(play) => apply_transport(&mut player.session, pa, play, now, pages),
+            PlayerReq::SeekTo(ns) => apply_seek_to(&mut player.session, pa, ns),
             // …and its twin, which does NOT resume: the scrub bar is how a paused film is moved.
             // The pump keeps the pause across it (see `commit_seek`).
-            PlayerReq::CommitSeek(ns) => commit_seek(ns),
+            PlayerReq::CommitSeek(ns) => commit_seek(&mut player.session, pa, ns),
             PlayerReq::More(action) => apply_more_action(&mut player.session, pa, bridge, action),
-            PlayerReq::CommitTrack(commit) => commit_track(&mut player.session, commit),
-            PlayerReq::ArmInfoPress => {
-                press.begin_ctl(now);
-                *ok_armed = true;
-            }
-            PlayerReq::Info(action) => {
-                apply_info_action(player, pa, repause_at, action, refresh_hubs, pages, bridge)
-            }
-            // The old `key_ok`'s tabs-row (`focus == 2`) and failure-read-out (`ChooseQuality`)
-            // arms, both of which presented a panel immediately rather than through the deferred
-            // press `ArmControlRow`/`ArmInfoPress` use.
+            PlayerReq::CommitTrack(commit) =>
+                commit_track(&mut player.session, pa, bridge.metadata_mut(), commit),
+            // The failure-read-out's recovery escape (`ChooseQuality`) and the Tracks->Timing hand-off, which
+            // present a panel immediately rather than through the deferred press `ArmControlRow` uses. The
+            // tabs row is not an asker: it asks `ToggleSection` (Info and Chapters are sections).
             PlayerReq::OpenOverlay(kind) => {
                 seed_menu_anchor(pages, bridge, kind);
                 super::bridge::open_player_overlay(&mut player.session, bridge.metadata_view(), pages, kind);
             }
-            // A pointer click on the control row: dip the same tvOS press `ArmInfoPress` does,
-            // for the transport's OWN control row rather than a panel's action column. The loop's
+            // A pointer click on the control row: dip a tvOS press for the transport's OWN control
+            // row, not a panel's. The loop's
             // existing commit-frame dispatch (`Route::Player => activate_player_row(...)`, below
             // in this same call chain) is unchanged and performs whatever the row decides.
             PlayerReq::ArmControlRow => {
@@ -671,13 +863,22 @@ pub(crate) fn player_requests(
                     activate_stand_in(player, pa, repause_at, ctrl, now, refresh_hubs, pages, bridge);
                 }
             }
+            // BACK over an offer: retire the segment in the store that resolves offers. The
+            // store's `skipped` set is read by `active_marker` and `synthesized_tail_marker`, so
+            // the row becomes the discs on the next resolve.
+            PlayerReq::DismissOffer(marker) => {
+                bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::MarkSkipped(marker));
+                performed.slot_refresh = true;
+            }
             // The STOP key, a BACK with nothing else open and the failure read-out's own BACK
             // escape all reach the same ritual.
             PlayerReq::Exit => {
+                performed.exiting = true;
                 exit_player(player, pa, repause_at, refresh_hubs, pages);
             }
         }
     }
+    performed
 }
 
 // (`reveal_played_episode` stood here. It answered one question — "is the page this session was
@@ -751,9 +952,11 @@ pub(crate) fn exit_player(
         &mut PlayerForegroundActuator { pa: &mut *pa, repause_at },
     );
     let ps = &mut player.session;
+    ps.finish_metric_request(plx_media::player::attempt_metrics::RequestOutcome::Cancelled);
+    pa.sync_request_metrics(ps);
     plx_media::route::cancel_play(ps); // BACK during a load: supersede, drop the landing
     close_player_overlays(pages);
-    plx_media::player::stop_bufferfeed(ps, pa);
+    plx_media::player::stop_playback(ps, pa);
     // `stop_bufferfeed` reports/clears a real engine through `report::ended`, but a refusal or a
     // BACK during resolve has no engine for teardown to take. The exit ritual still ends that
     // attempt, so retire its in-memory trace here as the common backstop.
@@ -904,10 +1107,16 @@ pub(crate) fn finish_playback(
     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
     bridge: &mut super::bridge::Bridge,
 ) -> bool {
+    player.session.finish_metric_request(
+        plx_media::player::attempt_metrics::RequestOutcome::Ended);
+    pa.sync_request_metrics(&mut player.session);
     if plx_media::route::next_episode_mode() != plx_media::route::NextEpisodeMode::Off
         && play_up_next(&mut player.session, pa, HUD_LINGER_MS, pages, bridge)
     {
         return true;
+    }
+    if plx_media::player::server_stop_applies(&player.session) {
+        return false;
     }
     exit_player(player, pa, repause_at, refresh_hubs, pages);
     // The ring goes back to the scrubber for the NEXT session, and the next session is a fresh
@@ -931,7 +1140,6 @@ pub(crate) fn activate_ctrl_row(
     bridge: &mut super::bridge::Bridge,
 ) -> bool {
     use plx_appkit::player_hud::ControlSlot;
-    use plx_appkit::skip_pill::SkipAction;
     match slot {
         // The row's two items, off the cursor the caller already parked (a click sets it
         // from the hit-test, a key press moved it). *Next Episode* starts the successor;
@@ -939,43 +1147,23 @@ pub(crate) fn activate_ctrl_row(
         // for it — the button exists so that "let it run" is a THING YOU CAN PRESS rather
         // than an absence, which on a countdown is the difference between choosing and
         // being caught out.
-        ControlSlot::UpNext(_) => {
+        ControlSlot::UpNext(_) | ControlSlot::AutomaticUpNext(_) => {
             if btn == plx_appkit::up_next::BTN_NEXT {
                 play_up_next(&mut player.session, pa, HUD_LINGER_MS, pages, bridge)
             } else {
                 if let Some(player) = super::bridge::player_mut(pages) {
-                    player.up_next.cancel();
+                    player.decline_pair();
                 }
                 false
             }
         }
-        ControlSlot::Skip(pr) => {
-            plx_telemetry::diag::event(plx_telemetry::diag::schema::DiagEvent::FeatureUsed {
-                feature: match pr.kind {
-                    plx_data::metadata::MarkerKind::Intro => plx_telemetry::diag::schema::Feature::SkipIntro,
-                    plx_data::metadata::MarkerKind::Credits => {
-                        plx_telemetry::diag::schema::Feature::SkipCredits
-                    }
-                },
-            });
-            match pr.action {
-                SkipAction::Seek(ns) => {
-                    // Retire the segment FIRST: the seek lands on the preceding keyframe, which
-                    // is usually still inside it, so without this the button comes straight back
-                    // (see `metadata::mark_skipped`).
-                    bridge.metadata_mut().run(plx_data::stores::metadata::MetadataCmd::MarkSkipped(pr.marker));
-                    request_seek(ns);
-                    resume_if_paused(pa);
-                    false
-                }
-                // a `final` credits segment: skipping it IS finishing the item
-                SkipAction::Finish => {
-                    player.session.finished = true;
-                    let _ = finish_playback(player, pa, repause_at, refresh_hubs, pages, bridge);
-                    true
-                }
-            }
+        // The Automatic skip prompt is the same two buttons: Watch (item 0) retires the segment without
+        // skipping it; the filled Skip (item 1) is what the clock would do, performed NOW.
+        ControlSlot::Skip(pr) if pr.automatic && btn == plx_appkit::up_next::BTN_CREDITS => {
+            bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::MarkSkipped(pr.marker));
+            false
         }
+        ControlSlot::Skip(pr) => perform_skip_prompt(player, pa, repause_at, pr, refresh_hubs, pages, bridge),
         ControlSlot::Discs(_) => false,
     }
 }
@@ -999,6 +1187,9 @@ pub(crate) fn play_up_next(
     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
     bridge: &mut super::bridge::Bridge,
 ) -> bool {
+    if plx_media::player::server_stop_applies(ps) {
+        return false;
+    }
     // clone off the `&'static` store BEFORE anything can replace it (see `Countdown::take`)
     let Some(u) = super::bridge::player_mut(pages).and_then(|player| player.up_next.take(ps)) else {
         return false;
@@ -1119,32 +1310,12 @@ pub(super) fn play_item_now_with<R: PlaybackResources>(
 /// adapter, the route and the trail in scope arrive back here as `PlayerReq`, drained by
 /// [`player_requests`].)
 
-/// **Perform the Info card's chosen action** — the half of the old `commit_info_panel` that needs
-/// the player adapter, the route and the trail. The card itself decided (its own `on_ok`) and
-/// is already dismissing; this is what the loop does about it.
-fn apply_info_action(
-    player: &mut plx_media::player::machine::Player,
-    pa: &mut plx_media::player::adapter::PlayerAdapter,
-    repause_at: &mut i64,
-    action: plx_appkit::info_panel::InfoAction,
-    refresh_hubs: &mut bool,
-    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
-    bridge: &mut super::bridge::Bridge,
-) {
-    match action {
-        plx_appkit::info_panel::InfoAction::FromBeginning => from_beginning(pa),
-        plx_appkit::info_panel::InfoAction::GoToDetail(rk) => {
-            go_to_detail(player, pa, repause_at, refresh_hubs, &rk, pages, bridge)
-        }
-        plx_appkit::info_panel::InfoAction::None => {}
-    }
-}
-
 /// Start the playing item over, playing: the Info card's *From beginning* and the
 /// `from_beginning` command.
-fn from_beginning(pa: &mut plx_media::player::adapter::PlayerAdapter) {
-    request_seek(0);
-    resume_if_paused(pa);
+fn from_beginning(ps: &mut plx_media::route::PlaybackSession,
+    pa: &mut plx_media::player::adapter::PlayerAdapter) {
+    request_seek(ps, pa, 0);
+    resume_if_paused(ps, pa);
 }
 
 /// Leave playback for the page of `rk`, the Info card's *Go to Show/Movie* and the `go_to_detail`
@@ -1210,12 +1381,18 @@ fn seed_menu_anchor(
         })
         .flatten();
     bridge.seed_player_menu_anchor(anchor);
+    // The More menu's folded rows (R2) ride the same press, and are cleared by every other open for the same reason.
+    let folded = (!readdress && matches!(kind, plx_screens::player::overlay::OverlayKind::More { .. }))
+        .then(|| super::bridge::player(pages).map(|screen| screen.more_folds(bridge.metadata_view())))
+        .flatten()
+        .unwrap_or_default();
+    bridge.seed_player_more_folds(folded);
 }
 
 /// **THE performer of a [`HudCommand`](plx_appkit::player_hud::command::HudCommand)**: one `match` over the closed vocabulary, which every route to
 /// a command ends in. A disc pressed with OK (`PlayerReq::Command`), one clicked
-/// ([`activate_player_row`]) and, in a later change, a More-menu row folded from a package all call
-/// this function, so a command can never mean one thing from a control and another from a menu.
+/// ([`activate_player_row`]) and a More-menu row folded from a package (the overlay closes More and asks
+/// `PlayerReq::Command`) all end in this function, so a command can never mean one thing from a control and another from a menu.
 ///
 /// It performs and does not decide: whether the command is enabled is the caller's, from
 /// `HudCommand::enabled` over the frame's `HudModel` (the screen's stops are absent for a control
@@ -1237,15 +1414,15 @@ pub(crate) fn perform_hud_command(
     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
     bridge: &mut super::bridge::Bridge,
 ) {
-    use plx_appkit::player_hud::command::{HudCommand, Section};
+    use plx_appkit::player_hud::command::HudCommand;
     use plx_media::route::QueueStep;
     use plx_screens::player::overlay::OverlayKind;
     use plx_screens::registry::PlayerReq;
     match command {
         HudCommand::TogglePlay => {
             match super::bridge::player_mut(pages).map(|screen| screen.toggle_play(None, now)) {
-                Some(PlayerReq::SeekTo(ns)) => apply_seek_to(pa, ns),
-                Some(PlayerReq::Transport(play)) => apply_transport(pa, play, now, pages),
+                Some(PlayerReq::SeekTo(ns)) => apply_seek_to(&mut player.session, pa, ns),
+                Some(PlayerReq::Transport(play)) => apply_transport(&mut player.session, pa, play, now, pages),
                 _ => {}
             }
         }
@@ -1254,7 +1431,7 @@ pub(crate) fn perform_hud_command(
             let target = super::bridge::player_mut(pages)
                 .and_then(|screen| screen.jump_by(&player.session, step, true, now));
             if let Some(target) = target {
-                commit_seek(target);
+                commit_seek(&mut player.session, pa, target);
             }
         }
         HudCommand::Previous => {
@@ -1275,18 +1452,10 @@ pub(crate) fn perform_hud_command(
             seed_menu_anchor(pages, bridge, kind);
             super::bridge::open_player_overlay(&mut player.session, bridge.metadata_view(), pages, kind);
         }
-        HudCommand::ToggleSection(section) => {
-            let kind = match section {
-                Section::Chapters => OverlayKind::Chapters,
-                Section::Info => OverlayKind::Info,
-            };
-            if super::bridge::player_overlay_kind(pages).is_some_and(|up| up.slot() == kind.slot()) {
-                super::bridge::dismiss_player_overlays(pages);
-            } else {
-                super::bridge::open_player_overlay(&mut player.session, bridge.metadata_view(), pages, kind);
-            }
-        }
-        HudCommand::FromBeginning => from_beginning(pa),
+        // A section is the player page's own state: the performer addresses the page with the toggle, and the
+        // page opens or closes it under the package's policy and seats its own focus.
+        HudCommand::ToggleSection(section) => super::bridge::toggle_player_section(pages, section),
+        HudCommand::FromBeginning => from_beginning(&mut player.session, pa),
         HudCommand::GoToDetail => {
             if let Some(rk) = plx_appkit::info_panel::detail_rk(bridge.metadata_view()).map(str::to_owned) {
                 go_to_detail(player, pa, repause_at, refresh_hubs, &rk, pages, bridge);
@@ -1304,12 +1473,14 @@ pub(crate) fn perform_hud_command(
 /// transport up. The one path the keys, OK on the picture, a panel's fall-through and the
 /// `toggle_play` command share.
 fn apply_transport(
+    ps: &mut plx_media::route::PlaybackSession,
     pa: &mut plx_media::player::adapter::PlayerAdapter,
     play: Option<bool>,
     now: u32,
     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
 ) {
-    set_transport_paused(pa, super::lifecycle::transport_target(play, super::lifecycle::viewer_paused()));
+    let target = super::lifecycle::transport_target(play, super::lifecycle::viewer_paused_for(ps, pa));
+    set_transport_paused(ps, pa, target);
     if let Some(player) = super::bridge::player_mut(pages) {
         player.hud.extend(now, HUD_LINGER_MS);
         player.publish();
@@ -1317,9 +1488,10 @@ fn apply_transport(
 }
 
 /// Perform a [`PlayerReq::SeekTo`](plx_screens::registry::PlayerReq::SeekTo): seek, and resume a paused film.
-fn apply_seek_to(pa: &mut plx_media::player::adapter::PlayerAdapter, ns: i64) {
-    request_seek(ns);
-    resume_if_paused(pa);
+fn apply_seek_to(ps: &mut plx_media::route::PlaybackSession,
+    pa: &mut plx_media::player::adapter::PlayerAdapter, ns: i64) {
+    request_seek(ps, pa, ns);
+    resume_if_paused(ps, pa);
 }
 
 /// Activate the player transport's focused CONTROL ROW item — the deferred half of a pointer
@@ -1384,12 +1556,13 @@ fn activate_stand_in(
 
 /// PAUSE — the dedicated transport key, which only ever pauses (PLAY is its other half).
 pub(crate) fn key_pause(
+    ps: &mut plx_media::route::PlaybackSession,
     pa: &mut plx_media::player::adapter::PlayerAdapter,
     now: u32,
     pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
 ) {
-    if super::bridge::player(pages).is_some() && !paused() {
-        if set_transport_paused(pa, true) {
+    if super::bridge::player(pages).is_some() && !super::lifecycle::viewer_paused_for(ps, pa) {
+        if set_transport_paused(ps, pa, true) {
             plx_telemetry::diag::event(plx_telemetry::diag::schema::DiagEvent::FeatureUsed {
                 feature: plx_telemetry::diag::schema::Feature::Pause,
             });
@@ -1434,18 +1607,18 @@ pub(crate) unsafe fn key_play(
         super::bridge::show_page(pages, AppArg::Player);
     } else if matches!(activation, ForegroundActivation::Ordinary) {
         if was_off_player {
-            if plx_media::player::start_bufferfeed(ps, pa) {
+            if plx_media::player::start_playback(ps, pa) {
                 // The origin is the page the PLAY key was pressed on — through the same one door
                 // `start_playback` uses, so the seed and the push cannot drift apart here.
                 enter_player(pages, bridge, Origin::Here, None);
                 // Keep the ordinary off-route start's existing stale-Pause defense. A foreground
                 // transition applies its explicit clock intent through the lifecycle actuator.
-                if paused() {
-                    set_transport_paused(pa, false);
+                if super::lifecycle::viewer_paused_for(ps, pa) {
+                    set_transport_paused(ps, pa, false);
                 }
             }
-        } else if paused() {
-            set_transport_paused(pa, false);
+        } else if super::lifecycle::viewer_paused_for(ps, pa) {
+            set_transport_paused(ps, pa, false);
         }
     }
     if was_off_player && !ptr.dpad_mode {
@@ -1493,7 +1666,7 @@ pub(crate) fn land_play_then_observe<S: ?Sized>(
 /// (`pump::native_seek_pump_tests` grades the arm, the landing and the re-pause). What is graded
 /// here is the app's half of that contract: the commit asks for the seek and nothing else, so no
 /// preroll, `resume_pend` or re-pause target is left for a caller to forget.
-#[cfg(test)]
+#[cfg(all(test, feature = "play-feed"))]
 mod paused_seek_tests {
     use super::*;
 
@@ -1501,25 +1674,28 @@ mod paused_seek_tests {
     #[test]
     fn a_scrub_commit_is_a_bare_seek_whether_or_not_the_film_is_paused() {
         let _g = plx_base::testlock::serial();
-        let was_paused = plx_media::player::TX.paused.load(Relaxed);
-        let (was_seek, was_resume, was_seeking) = (seek_pending(), resume_pend(), plx_media::player::SHARED.seeking.load(Relaxed));
-        set_resume_pend(false);
+        let was_paused = plx_play_feed::shared::FEED_TX.paused.load(Relaxed);
+        let (was_seek, was_seeking) = (plx_play_feed::shared::FEED_TX.seek_to_ns.load(Relaxed), plx_play_feed::shared::FEED_SHARED.seeking.load(Relaxed));
         for paused in [true, false] {
-            plx_media::player::TX.paused.store(paused, Relaxed);
-            commit_seek(42_000_000_000);
-            assert_eq!(seek_pending(), 42_000_000_000, "the seek really was requested");
-            assert!(!resume_pend());
+            let mut ps = plx_media::route::PlaybackSession::IDLE;
+            let mut pa = crate::app::adapters::backends::test_adapter();
+            plx_media::player::commit_paused(&mut ps, &mut pa, paused);
+            commit_seek(&mut ps, &mut pa, 42_000_000_000);
+            assert_eq!(plx_play_feed::shared::FEED_TX.seek_to_ns.load(Relaxed), 42_000_000_000,
+                "the command itself must carry the target");
+            assert!(!resume_pend(&ps));
             assert!(
-                !plx_media::player::seek_preroll_active(),
+                !plx_media::player::seek_preroll_active(&ps),
                 "the pump opens the preroll when it arms the seek; the commit does not",
             );
         }
-        plx_media::player::TX.paused.store(was_paused, Relaxed);
-        // Restore what the commit wrote: a seek left in flight reads as `Seeking` to every
-        // later test of this binary.
-        plx_media::player::TX.seek_to_ns.store(was_seek, Relaxed);
-        plx_media::player::SHARED.seeking.store(was_seeking, Relaxed);
-        set_resume_pend(was_resume);
+        // The commit published the Pause to the Feed's global: put it back, and the seek the commit
+        // left in flight, which reads as `Seeking` to every later test of this binary.
+        let mut ps = plx_media::route::PlaybackSession::IDLE;
+        let mut pa = crate::app::adapters::backends::test_adapter();
+        plx_media::player::commit_paused(&mut ps, &mut pa, was_paused);
+        plx_play_feed::shared::FEED_TX.seek_to_ns.store(was_seek, Relaxed);
+        plx_play_feed::shared::FEED_SHARED.seeking.store(was_seeking, Relaxed);
     }
 }
 
@@ -2005,4 +2181,42 @@ mod play_start_caps_tests {
         assert!(!start.forced_feeds_audio_track("dca", 6), "and Force Direct Play will not feed it");
         assert!(plx_platform::devcaps::caps().audio_supports("dts", 6), "the boot value is untouched");
     }
+}
+
+/// Both a manual press and an automatic expiry use this exact native-action path.
+#[allow(clippy::too_many_arguments)]
+fn perform_skip_prompt(player: &mut plx_media::player::machine::Player,
+    pa: &mut plx_media::player::adapter::PlayerAdapter, repause_at: &mut i64,
+    pr: plx_appkit::skip_pill::Prompt, refresh_hubs: &mut bool,
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>, bridge: &mut super::bridge::Bridge) -> bool {
+    use plx_appkit::skip_pill::SkipAction;
+    if plx_media::player::server_stop_applies(&player.session) {
+        return false;
+    }
+    bridge.metadata_run(plx_data::stores::metadata::MetadataCmd::MarkSkipped(pr.marker));
+            plx_telemetry::diag::event(plx_telemetry::diag::schema::DiagEvent::FeatureUsed {
+                feature: match pr.kind {
+                    plx_data::metadata::MarkerKind::Intro => plx_telemetry::diag::schema::Feature::SkipIntro,
+                    plx_data::metadata::MarkerKind::Credits => {
+                        plx_telemetry::diag::schema::Feature::SkipCredits
+                    }
+                },
+            });
+            match pr.action {
+                SkipAction::Seek(ns) => {
+                    // Retire the segment FIRST: the seek lands on the preceding keyframe, which
+                    // is usually still inside it, so without this the button comes straight back
+                    // (see `metadata::mark_skipped`).
+                    request_seek(&mut player.session, pa, ns);
+                    resume_if_paused(&mut player.session, pa);
+                    false
+                }
+                // a `final` credits segment: skipping it IS finishing the item
+                SkipAction::Finish => {
+                    player.session.finished = true;
+                    let _ = finish_playback(player, pa, repause_at, refresh_hubs, pages, bridge);
+                    true
+                }
+            }
+
 }

@@ -788,8 +788,13 @@ pub enum NavOp<A> {
     Push(A),
     Pop,
     PopTo(EntryId),
+    /// Reveal the nearest committed ancestor with the same screen argument. Focus identities
+    /// need not be navigation-entry identities (nested route surfaces deliberately remap them).
+    PopToArg(A),
     Replace(A),
     SelectTab(A),
+    /// Select a tab and put its child on top in the same commit. Back reveals the tab's page.
+    SelectTabWithChild { tab: A, child: A },
     Present(A),
     Dismiss(EntryId),
     Cancel,
@@ -815,6 +820,8 @@ pub enum MachineId {
     Store(StoreOrd),
     Instance(InstanceId),
     Cache,
+    /// The player-HUD package store (`plx_data::hudpacks`), owned by the Bridge: the address its commands are delivered to.
+    Huds,
 }
 
 impl MachineId {
@@ -830,6 +837,7 @@ impl MachineId {
             Self::Store(id) => { c.u32(6).u32(id.0); }
             Self::Instance(id) => { c.u32(7).u32(id.0); }
             Self::Cache => { c.u32(8); }
+            Self::Huds => { c.u32(9); }
         }
     }
 }
@@ -1113,6 +1121,21 @@ impl Measure for BareMeasure {
     }
 }
 
+/// **The HUD cost model**: whole-pixel advances of the two shipped faces and a line height of
+/// `LINE_HEIGHT` x size ([`plx_base::fontcov::advances`]). The type is `fontcov`'s (base) and the trait is this
+/// module's, so the impl lives here, beside [`ShippedMeasure`]'s.
+impl Measure for plx_base::fontcov::advances::WholePixelMeasure {
+    fn width(&self, s: &CStr, sz: i32, bold: bool) -> f32 {
+        self.face(bold).width(&s.to_string_lossy(), sz)
+    }
+    fn cap_h(&self, sz: i32) -> f32 {
+        sz as f32 * plx_base::fontcov::advances::CAP_HEIGHT
+    }
+    fn line_h(&self, sz: i32) -> f32 {
+        sz as f32 * plx_base::fontcov::advances::LINE_HEIGHT
+    }
+}
+
 /// The host-test text measure over the shipped faces' real advances. The type is `fontcov`'s (base)
 /// and the trait is this module's, so the impl lives here: the lowest layer that names both, and
 /// the one place the orphan rule lets it sit once the layers are crates.
@@ -1122,9 +1145,9 @@ impl Measure for plx_base::fontcov::advances::ShippedMeasure {
         plx_base::fontcov::advances::shipped(bold).width(&s.to_string_lossy(), sz)
     }
     fn cap_h(&self, sz: i32) -> f32 {
-        sz as f32 * 0.73
+        sz as f32 * plx_base::fontcov::advances::CAP_HEIGHT
     }
     fn line_h(&self, sz: i32) -> f32 {
-        sz as f32 * 1.21
+        sz as f32 * plx_base::fontcov::advances::LINE_HEIGHT
     }
 }

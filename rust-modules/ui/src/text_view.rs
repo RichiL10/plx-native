@@ -93,6 +93,9 @@ pub struct TextView<'a> {
     col: [f32; 4],
     bold: c_int,
     leading: f32, // line pitch; 0 = derive from sz
+    /// px of letter-spacing between glyphs (negative tightens), 0 = none. Measured by the wrap and
+    /// drawn through [`Label::tracking`]; see [`tracking`](Self::tracking).
+    tracking: f32,
     align: HAlign,
     max_lines: usize,                      // 0 = unlimited
     break_long_words: bool, // preserve oversized words by wrapping at UTF-8 character boundaries
@@ -138,6 +141,7 @@ impl<'a> TextView<'a> {
             col,
             bold: 0,
             leading: 0.0,
+            tracking: 0.0,
             align: HAlign::Left,
             max_lines: 0,
             break_long_words: false,
@@ -164,14 +168,18 @@ impl<'a> TextView<'a> {
     }
 
     fn width(&self, text: &std::ffi::CStr, bold: bool) -> f32 {
-        match self.measure {
+        let plain = match self.measure {
             Some(measure) => measure.width(text, self.sz, bold),
             None => {
                 #[cfg(any(test, feature = "test-support"))]
                 assert!(!FORBID_LIVE.with(std::cell::Cell::get), "live TextView measurement forbidden");
                 plx_gfx::text::text_width(text.as_ptr(), self.sz, i32::from(bold))
             }
+        };
+        if self.tracking == 0.0 {
+            return plain;
         }
+        plain + plx_gfx::text::tracking_extra(&text.to_string_lossy(), self.tracking)
     }
 
     fn elide(&self, text: &str, width: f32) -> String {
@@ -190,6 +198,15 @@ impl<'a> TextView<'a> {
     }
     pub fn h(mut self, a: HAlign) -> Self {
         self.align = a;
+        self
+    }
+    /// Letter-spacing in px between glyphs (the board's `letter-spacing: -.02em` on a title is
+    /// `-0.02 * sz`). The wrap measures every line tracked and the draw sets it tracked, so a
+    /// title fits the column it was wrapped for. Right-to-left text is never tracked
+    /// ([`plx_gfx::text::tracking_extra`]). A line CLIPPED by `max_lines`/`trailing` is
+    /// elided against the untracked width, so a tracked view is for text that wraps whole.
+    pub fn tracking(mut self, px: f32) -> Self {
+        self.tracking = px;
         self
     }
     /// Preserve the complete text of an oversized word by wrapping it across lines. Opt in
@@ -361,6 +378,7 @@ impl<'a> TextView<'a> {
         self.text.hash(&mut h);
         self.sz.hash(&mut h);
         self.bold.hash(&mut h);
+        self.tracking.to_bits().hash(&mut h);
         (width as i32).hash(&mut h);
         self.max_lines.hash(&mut h);
         self.break_long_words.hash(&mut h);
@@ -610,6 +628,36 @@ impl<'a> TextView<'a> {
             .unwrap_or(0.0)
     }
 
+    /// **The horizontal extent of the ink [`draw`](Self::draw) puts into `frame`**, as `(left, right)`
+    /// in the frame's coordinates: the widest wrapped line placed by the block's own alignment
+    /// ([`line_x`](Self::line_x), the rule every draw path uses), with the bold lead run included in
+    /// line 0 and a trailing "MORE" run left out. `frame.w` is the wrap width, as for `draw`; only
+    /// `frame.x` and `frame.w` are read. It shares the memoised wrap, so asked beside the draw (or
+    /// the [`measure_h`](Self::measure_h) that sized the frame) it measures nothing new. An empty
+    /// block has no ink: `(frame.x, frame.x)`.
+    ///
+    /// A hero's shade stands behind exactly this ([`crate::hero_shade::HeroShade::add_ink`]): the
+    /// text's own extent, not the max-width box the paragraph was wrapped into.
+    pub fn ink_span(&self, frame: Rect) -> (f32, f32) {
+        let wrapped = self.wrap(frame.w);
+        let lead_w = self.lead_w();
+        let align = self.drawn_align();
+        let mut span: Option<(f32, f32)> = None;
+        for (i, &text_w) in wrapped.widths.iter().enumerate() {
+            let dx = if i == 0 { lead_w } else { 0.0 };
+            let lx = self.line_x(frame, dx, text_w);
+            // Line 0's lead stands at the column edge, or just left of the text when right-aligned.
+            let left = if i == 0 && lead_w > 0.0 {
+                if align == HAlign::Right { lx - lead_w } else { frame.x }
+            } else {
+                lx
+            };
+            let right = lx + text_w;
+            span = Some(span.map_or((left, right), |(l, r)| (l.min(left), r.max(right))));
+        }
+        span.unwrap_or((frame.x, frame.x))
+    }
+
     /// Draw into `frame`: `frame.w` is the wrap width, `frame.x/y` the top-left. Line 0's cap band
     /// sits at `frame.y`, each subsequent line one `leading` below. Returns the consumed height.
     ///
@@ -733,7 +781,8 @@ impl<'a> TextView<'a> {
             }
             let mut lab = Label::new(tc.as_ptr(), self.sz, self.col)
                 .h(align)
-                .v(VAlign::CapTop);
+                .v(VAlign::CapTop)
+                .tracking(self.tracking);
             if self.bold == 1 {
                 lab = lab.bold();
             }
@@ -1191,5 +1240,62 @@ mod tests {
         assert_eq!(at("سلام", HAlign::Left), 180.0, "an RTL paragraph's left is its end: drawn at the right");
         assert_eq!(at("سلام", HAlign::Right), 180.0);
         assert_eq!(at("سلام", HAlign::Center), 105.0);
+    }
+    /// **The ink span is the widest wrapped line, placed as the draw places it** (`line_x`): not the
+    /// column the paragraph was wrapped into. 10 px a character: "aaaa bbbb" (90) and "cc dd" (50)
+    /// in a 100 px column.
+    #[test]
+    fn the_ink_span_is_the_widest_line_placed_by_the_blocks_alignment() {
+        let _guard = ForbidLive::enter();
+        let frame = Rect::new(30.0, 10.0, 100.0, 0.0);
+        let view = |align| {
+            TextView::new("aaaa bbbb cc dd", theme::size::BODY, theme::TEXT_PRIMARY).with_measure(&TenPx).h(align)
+        };
+        assert_eq!(lines_of(&view(HAlign::Left), 100.0), ["aaaa bbbb", "cc dd"], "the premise: two lines, 90 and 50");
+        assert_eq!(view(HAlign::Left).ink_span(frame), (30.0, 120.0), "left: from the column edge to the widest line's end");
+        assert_eq!(view(HAlign::Right).ink_span(frame), (40.0, 130.0), "right: the widest line ends at the column's right edge");
+        assert_eq!(view(HAlign::Center).ink_span(frame), (35.0, 125.0), "centre: the widest line, centred");
+        let one = TextView::new("aaaa", theme::size::BODY, theme::TEXT_PRIMARY).with_measure(&TenPx);
+        assert_eq!(one.ink_span(frame), (30.0, 70.0), "a short line is its own width, not the column's");
+        let none = TextView::new("", theme::size::BODY, theme::TEXT_PRIMARY).with_measure(&TenPx);
+        assert_eq!(none.ink_span(frame), (30.0, 30.0), "no text, no ink");
+        let rtl = TextView::new("سلام عليكم", theme::size::BODY, theme::TEXT_PRIMARY).with_measure(&TenPx);
+        assert_eq!(rtl.ink_span(frame).1, 130.0, "a right-to-left paragraph ends at the column's right edge");
+    }
+
+    /// The lead run is ink: line 0 starts at the column edge with it and ends after its text.
+    #[test]
+    fn the_ink_span_includes_the_lead_run() {
+        let _guard = ForbidLive::enter();
+        let frame = Rect::new(30.0, 10.0, 100.0, 0.0);
+        let led = TextView::new("aaaa bbbb", theme::size::BODY, theme::TEXT_PRIMARY)
+            .with_measure(&TenPx).lead("Lead:", theme::TEXT_PRIMARY);
+        // the lead is 50 px plus a 10 px space, so line 0 holds "aaaa" (40) after it and "bbbb" wraps
+        assert_eq!(lines_of(&led, 100.0), ["aaaa", "bbbb"]);
+        assert_eq!(led.ink_span(frame), (30.0, 130.0));
+        let short = TextView::new("aa", theme::size::BODY, theme::TEXT_PRIMARY)
+            .with_measure(&TenPx).lead("Lead:", theme::TEXT_PRIMARY);
+        assert_eq!(short.ink_span(frame), (30.0, 110.0), "the lead and the text after it, no further");
+    }
+
+    /// Tracking is part of the MEASURE, not only of the draw: a word that fits its column only
+    /// because the gaps are tightened must wrap as one line, and the same word untracked must not.
+    #[test]
+    fn a_tracked_view_wraps_by_its_tracked_width() {
+        struct Ten;
+        impl plx_machine::machine::Measure for Ten {
+            fn width(&self, s: &std::ffi::CStr, _: i32, _: bool) -> f32 {
+                s.to_bytes().len() as f32 * 10.0
+            }
+            fn cap_h(&self, _: i32) -> f32 { 20.0 }
+            fn line_h(&self, _: i32) -> f32 { 28.0 }
+        }
+        let _guard = ForbidLive::enter();
+        let plain = TextView::new("abcd", 20, theme::TEXT_PRIMARY).with_measure(&Ten).break_long_words();
+        assert!(plain.wrap(35.0).lines.len() > 1, "40 px does not fit 35");
+        let tight = TextView::new("abcd", 20, theme::TEXT_PRIMARY).with_measure(&Ten).break_long_words().tracking(-2.0);
+        let w = tight.wrap(35.0);
+        assert_eq!(w.lines.len(), 1, "40 - 3 gaps * 2 = 34 fits 35");
+        assert!((w.widths[0] - 34.0).abs() < 1e-4);
     }
 }

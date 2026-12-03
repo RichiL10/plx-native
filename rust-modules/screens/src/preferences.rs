@@ -18,9 +18,10 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Receiver};
-use plx_plex::plex::session::{DolbyVisionMode, InstantDpadSeeking, UiResolution};
+use plx_appkit::skip_policy::MarkerPrefsView;
+use plx_plex::plex::session::{MarkerSkipMode, DolbyVisionMode, InstantDpadSeeking, UiResolution, UriEngine};
 use plx_plex::plex::account::{AudioPreferences, PreferenceError, PreferenceRequest, PreferenceSnapshot, PreferenceUpdate};
-use plx_media::route::{Choice, DeckPress, DirectPlayMode, NextEpisodeMode, Quality, SkipInterval, SubtitlePosition, SubtitleSize, HdrOverlayBrightness};
+use plx_media::route::{Choice, DeckPress, DirectPlayMode, NextEpisodeMode, Quality, SkipInterval, SubtitlePosition, SubtitleSize, SubtitleTone, HdrOverlayBrightness};
 use plx_ui::form::{Form, FormId, FormSection, FormTable, RowKey, RowKind};
 use plx_ui::frame::Budget;
 use plx_machine::machine::{Canon, Cx, Delivery, Edge, Effects, EntryId, FocusKey, Fx, GroupId,
@@ -37,7 +38,7 @@ use super::registry::{word, AccountPreferenceReply, AppFx, PreferenceCmd, BAND};
 mod picker;
 pub use picker::{PickerPage, SHAPE as PICKER_SHAPE};
 
-pub const SHAPE: &str = "PreferencesV4{kind:u8,selection:u32,busy:bool,status:str,quality:u8,direct_play:u8,values:[str]}";
+pub const SHAPE: &str = "PreferencesV5{kind:u8,selection:u32,busy:bool,status:str,quality:u8,direct_play:u8,values:[str],marker:{scope:u64,needs_refresh:bool,intro_grant:bool,credits_grant:bool,intro:u8,credits:u8}}";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind { Playback, AudioSubtitles }
@@ -45,12 +46,16 @@ impl PickerKind {
     fn title(self) -> &'static str { match self {
         Self::Quality => plx_platform::i18n::msg::settings_playback_quality(), Self::DirectPlay => plx_platform::i18n::msg::settings_playback_direct_play(),
         Self::SubtitleSize => plx_platform::i18n::msg::settings_playback_subtitle_size(), Self::SubtitlePosition => plx_platform::i18n::msg::settings_playback_subtitle_position(),
+        Self::SubtitleColor => plx_platform::i18n::msg::settings_playback_subtitle_color(),
         Self::HdrOverlay => plx_platform::i18n::msg::settings_playback_hdr_overlay(),
         Self::NextEpisode => plx_platform::i18n::msg::settings_playback_next_episode(),
         Self::DeckPress => plx_platform::i18n::msg::settings_playback_deck_press(),
         Self::SkipInterval => plx_platform::i18n::msg::settings_playback_skip_interval(),
         Self::InstantDpadSeeking => plx_platform::i18n::msg::settings_playback_instant_dpad_seeking(),
+        Self::UriEngine => plx_platform::i18n::msg::settings_playback_uri_engine(),
         Self::DolbyVision => plx_platform::i18n::msg::settings_playback_dolby_vision(),
+        Self::IntroSkip => plx_platform::i18n::msg::settings_playback_intro_skip(),
+        Self::CreditsSkip => plx_platform::i18n::msg::settings_playback_credits_skip(),
         Self::UiResolution => plx_platform::i18n::msg::settings_resolution_title(),
         Self::AudioLanguage => plx_platform::i18n::msg::settings_audio_language(), Self::SubtitleMode => plx_platform::i18n::msg::settings_audio_subtitles(),
         Self::SubtitleLanguage => plx_platform::i18n::msg::settings_audio_subtitle_language(), Self::ForcedSubtitles => plx_platform::i18n::msg::settings_audio_forced_subtitles(),
@@ -62,22 +67,31 @@ impl PickerKind {
         Self::DirectPlay => plx_platform::i18n::msg::settings_playback_direct_play_copy(),
         Self::SubtitleSize => plx_platform::i18n::msg::settings_playback_subtitle_size_copy(),
         Self::SubtitlePosition => plx_platform::i18n::msg::settings_playback_subtitle_position_copy(),
+        Self::SubtitleColor => plx_platform::i18n::msg::settings_playback_subtitle_color_copy(),
         Self::HdrOverlay => plx_platform::i18n::msg::settings_playback_hdr_overlay_copy(),
         Self::NextEpisode => plx_platform::i18n::msg::settings_playback_next_episode_copy(),
         Self::DeckPress => plx_platform::i18n::msg::settings_playback_deck_press_copy(),
         Self::SkipInterval => plx_platform::i18n::msg::settings_playback_skip_interval_copy(),
         Self::InstantDpadSeeking => plx_platform::i18n::msg::settings_playback_instant_dpad_seeking_copy(),
+        Self::UriEngine => plx_platform::i18n::msg::settings_playback_uri_engine_copy(),
         Self::DolbyVision => plx_platform::i18n::msg::settings_playback_dolby_vision_copy(),
+        Self::IntroSkip => plx_platform::i18n::msg::settings_playback_intro_skip_copy(),
+        Self::CreditsSkip => plx_platform::i18n::msg::settings_playback_credits_skip_copy(),
         Self::UiResolution => plx_platform::i18n::msg::settings_resolution_detail(),
         Self::AudioLanguage | Self::SubtitleMode | Self::SubtitleLanguage | Self::ForcedSubtitles => plx_platform::i18n::msg::settings_audio_account_note(),
     }}
     /// The field-list page this field belongs to; `None` for a field the Settings root lists itself.
     fn kind(self) -> Option<Kind> {
         match self {
-            Self::Quality | Self::DirectPlay | Self::SubtitleSize | Self::SubtitlePosition | Self::HdrOverlay | Self::NextEpisode | Self::DeckPress | Self::SkipInterval | Self::InstantDpadSeeking | Self::DolbyVision => Some(Kind::Playback),
-            Self::AudioLanguage | Self::SubtitleMode | Self::SubtitleLanguage | Self::ForcedSubtitles => Some(Kind::AudioSubtitles),
+            Self::Quality | Self::DirectPlay | Self::HdrOverlay | Self::NextEpisode | Self::DeckPress | Self::SkipInterval | Self::InstantDpadSeeking | Self::UriEngine | Self::DolbyVision | Self::IntroSkip | Self::CreditsSkip => Some(Kind::Playback),
+            Self::AudioLanguage | Self::SubtitleMode | Self::SubtitleLanguage | Self::ForcedSubtitles | Self::SubtitleSize | Self::SubtitlePosition | Self::SubtitleColor => Some(Kind::AudioSubtitles),
             Self::UiResolution => None,
         }
+    }
+    /// Whether this field is a Plex ACCOUNT preference (saved to the account, loaded with it); every
+    /// other field is this app's own, per profile, and never touches the account.
+    fn is_account(self) -> bool {
+        matches!(self, Self::AudioLanguage | Self::SubtitleMode | Self::SubtitleLanguage | Self::ForcedSubtitles)
     }
     /// The crumb over this field's picker: the title of the page it was opened from.
     fn parent_title(self) -> &'static str {
@@ -95,7 +109,7 @@ impl Kind {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Value { InstantDpadSeeking(InstantDpadSeeking), DolbyVision(DolbyVisionMode), Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(SubtitleSize), SubtitlePosition(SubtitlePosition), HdrOverlay(HdrOverlayBrightness), NextEpisode(NextEpisodeMode), DeckPress(DeckPress), SkipInterval(SkipInterval), UiResolution(UiResolution), Language(String), Mode(i64), Forced(i64) }
+enum Value { IntroSkip(MarkerSkipMode, u64), CreditsSkip(MarkerSkipMode, u64), InstantDpadSeeking(InstantDpadSeeking), UriEngine(UriEngine), DolbyVision(DolbyVisionMode), Quality(Quality), DirectPlay(DirectPlayMode), SubtitleSize(SubtitleSize), SubtitlePosition(SubtitlePosition), SubtitleTone(SubtitleTone), HdrOverlay(HdrOverlayBrightness), NextEpisode(NextEpisodeMode), DeckPress(DeckPress), SkipInterval(SkipInterval), UiResolution(UiResolution), Language(String), Mode(i64), Forced(i64) }
 
 /// The hashed half of a transaction: what the page shows while a load or save is in flight.
 struct Io { busy: bool, status: String }
@@ -132,8 +146,9 @@ impl Whose {
         let name = account.name.unwrap_or_else(|| plx_platform::i18n::msg::settings_account_title().to_string());
         (profile.generation, Self::Profile(name))
     }
-    /// The Playback list's Profile rows cannot be changed.
-    fn read_only(&self, kind: Kind) -> bool { kind == Kind::Playback && *self == Self::Nobody }
+    /// The rows that are this app's own per-profile picks (every Playback row, and the Look group of
+    /// Audio & subtitles) cannot be changed.
+    fn read_only(&self) -> bool { *self == Self::Nobody }
 }
 
 /// The copy under the title: the failure / progress status (with the Force note while Forced is
@@ -162,7 +177,7 @@ fn copy_text<'a>(subject: Subject, status: &'a str, direct_play: DirectPlayMode,
     }
     if forced { return Cow::Borrowed(plx_platform::i18n::msg::settings_playback_force_note()); }
     Cow::Borrowed(match subject {
-        Subject::Page(_) => plx_platform::i18n::msg::settings_audio_account_note(),
+        Subject::Page(_) => plx_platform::i18n::msg::settings_audio_page_copy(),
         Subject::Picker(field) => field.copy(),
     })
 }
@@ -255,14 +270,18 @@ impl Txn {
     fn save_local(&mut self, io: &mut Io, value: Value, fx: &mut Effects<'_, InnerHost>) {
         let (reply, rx) = mpsc::channel();
         let command = match value {
+            Value::IntroSkip(mode, scope) => PreferenceCmd::ChooseMarker { kind: plx_data::metadata::MarkerKind::Intro, mode, scope, reply },
+            Value::CreditsSkip(mode, scope) => PreferenceCmd::ChooseMarker { kind: plx_data::metadata::MarkerKind::Credits, mode, scope, reply },
             Value::Quality(quality) => PreferenceCmd::Choose(Choice::Quality(quality), reply),
             Value::DirectPlay(mode) => PreferenceCmd::Choose(Choice::DirectPlay(mode), reply),
             Value::SubtitleSize(size) => PreferenceCmd::Choose(Choice::SubtitleSize(size), reply),
             Value::SubtitlePosition(position) => PreferenceCmd::Choose(Choice::SubtitlePosition(position), reply),
+            Value::SubtitleTone(tone) => PreferenceCmd::Choose(Choice::SubtitleTone(tone), reply),
             Value::HdrOverlay(brightness) => PreferenceCmd::Choose(Choice::HdrOverlayBrightness(brightness), reply),
             Value::NextEpisode(mode) => PreferenceCmd::Choose(Choice::NextEpisode(mode), reply),
             Value::DeckPress(mode) => PreferenceCmd::Choose(Choice::DeckPress(mode), reply),
             Value::InstantDpadSeeking(seeking) => PreferenceCmd::Choose(Choice::InstantDpadSeeking(seeking), reply),
+            Value::UriEngine(engine) => PreferenceCmd::Choose(Choice::UriEngine(engine), reply),
             Value::DolbyVision(mode) => PreferenceCmd::Choose(Choice::DolbyVision(mode), reply),
             Value::SkipInterval(interval) => PreferenceCmd::Choose(Choice::SkipInterval(interval), reply),
             // Install-wide, not a seated profile's live setting, so it has no `Choice`.
@@ -326,7 +345,7 @@ impl Txn {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RowId { Field(PickerKind), Retry }
+enum RowId { Field(PickerKind), PlayerHud, Retry }
 impl FormId for RowId {
     /// Hand-assigned, per page: each field's position in ITS page's list (what its table index was
     /// before the page moved onto a form, so a recorded focus on a field row is unchanged), Retry
@@ -335,8 +354,13 @@ impl FormId for RowId {
         RowKey(match self {
             Self::Field(PickerKind::Quality | PickerKind::AudioLanguage) => 0,
             Self::Field(PickerKind::DirectPlay | PickerKind::SubtitleMode) => 1,
-            Self::Field(PickerKind::SubtitleSize | PickerKind::SubtitleLanguage) => 2,
-            Self::Field(PickerKind::SubtitlePosition | PickerKind::ForcedSubtitles) => 3,
+            Self::Field(PickerKind::SubtitleLanguage) => 2,
+            Self::Field(PickerKind::ForcedSubtitles) => 3,
+            // Moved from the Playback list to the Audio & subtitles page, whose own keys 0-3 they
+            // must not meet.
+            Self::Field(PickerKind::SubtitleSize) => 15,
+            Self::Field(PickerKind::SubtitlePosition) => 16,
+            Self::Field(PickerKind::SubtitleColor) => 18,
             Self::Field(PickerKind::NextEpisode) => 4,
             Self::Field(PickerKind::SkipInterval) => 5,
             Self::Field(PickerKind::DeckPress) => 7,
@@ -345,6 +369,10 @@ impl FormId for RowId {
             Self::Field(PickerKind::UiResolution) => 9,
             Self::Field(PickerKind::InstantDpadSeeking) => 10,
             Self::Field(PickerKind::DolbyVision) => 11,
+            Self::Field(PickerKind::UriEngine) => 17,
+            Self::PlayerHud => 12,
+            Self::Field(PickerKind::IntroSkip) => 13,
+            Self::Field(PickerKind::CreditsSkip) => 14,
             Self::Retry => 6,
         })
     }
@@ -353,6 +381,7 @@ impl FormId for RowId {
 enum Action { Open, Retry }
 
 struct State {
+    marker_prefs: MarkerPrefsView,
     kind: Kind, selected: u32, io: Io,
     quality: Quality, direct_play: DirectPlayMode, values: Vec<String>,
 }
@@ -361,6 +390,7 @@ impl LogicalState for State {
         c.u8(self.kind as u8).u32(self.selected).bool(self.io.busy).str(&self.io.status)
             .u8(self.quality as u8).u8(self.direct_play as u8).u32(self.values.len() as u32);
         for v in &self.values { c.str(v); }
+        write_marker_prefs(c, self.marker_prefs);
     }
     fn probe(&self, out: &mut String) {
         out.push_str(&format!("preferences {:?} sel={} busy={}", self.kind, self.selected, self.io.busy));
@@ -368,21 +398,27 @@ impl LogicalState for State {
 }
 
 pub struct PreferencesPage {
+    marker_prefs: MarkerPrefsView,
     entry: EntryId,
     form: FormTable<RowId, Action, SettingsPage>,
     state: State,
+    /// The page's own sentence: the status while one is showing, else what the page is about. The
+    /// sentence under the title is the focused row's ([`row_sentence`]) and falls back to this.
     copy: String,
+    /// The sentence beside the table, which fades to the focused row's.
+    follow: plx_ui::follow_copy::FollowCopy,
     txn: Txn,
     /// The caption Size/Position the rows were last built from. Not canonical state: it only
     /// notices a pick made elsewhere (the player's Style pages, or this page's picker, which
     /// publish the live value before their write lands) so the cached read-outs are rebuilt.
-    look: (SubtitleSize, SubtitlePosition, HdrOverlayBrightness),
+    look: (SubtitleSize, SubtitlePosition, SubtitleTone, HdrOverlayBrightness),
     /// The next-episode mode, deck press and skip interval the rows were last built from (not
     /// canonical state, like `look`).
     next_episode: NextEpisodeMode,
     deck_press: DeckPress,
     skip_interval: SkipInterval,
     instant_dpad_seeking: InstantDpadSeeking,
+    uri_engine: UriEngine,
     dolby_vision: DolbyVisionMode,
     /// Whose settings the list was last built for, with the profile publication it read that from
     /// (not canonical state, like `look`: the copy and the rows' dimming are not hashed either).
@@ -390,20 +426,27 @@ pub struct PreferencesPage {
 }
 impl PreferencesPage {
     pub fn new(entry: EntryId, kind: Kind) -> Self {
-        let mut s = Self { entry, form: FormTable::new(BAND),
-            state: State { kind, selected: 0, io: Io { busy: false, status: String::new() },
+        let mut s = Self { marker_prefs: Default::default(), entry, form: FormTable::new(BAND),
+            state: State { marker_prefs: Default::default(), kind, selected: 0, io: Io { busy: false, status: String::new() },
                 quality: plx_media::route::quality(), direct_play: plx_media::route::direct_play_mode(), values: Vec::new() },
-            copy: String::new(), txn: Txn::new(false),
-            look: (plx_media::route::subtitle_size(), plx_media::route::subtitle_position(), plx_media::route::hdr_overlay_brightness()),
+            copy: String::new(), follow: plx_ui::follow_copy::FollowCopy::new(""), txn: Txn::new(false),
+            look: (plx_media::route::subtitle_size(), plx_media::route::subtitle_position(), plx_media::player::subtitle_tone(), plx_media::route::hdr_overlay_brightness()),
             next_episode: plx_media::route::next_episode_mode(), deck_press: plx_media::route::deck_press(),
             skip_interval: plx_media::route::skip_interval(), instant_dpad_seeking: plx_media::route::instant_dpad_seeking(),
+            uri_engine: plx_media::route::uri_engine(),
             dolby_vision: plx_media::route::dolby_vision_mode(), whose: Whose::now() };
         s.rebuild(None);
+        // A page opens on its first row's sentence at once, with nothing fading.
+        s.follow = plx_ui::follow_copy::FollowCopy::new(&s.sentence());
         s
     }
     fn view(&self) -> TableScreen<'_> {
-        TableScreen::new(Header::new(RouteLayout::screen(), Some(plx_platform::i18n::msg::settings_title()),
-            self.state.kind.title(), &self.copy), &self.form.table, GroupId(0), self.entry).keyed(&self.form)
+        TableScreen::new(Header::new(RouteLayout::settings_page(), Some(plx_platform::i18n::msg::settings_title()),
+            self.state.kind.title(), &self.copy).with_follow(&self.follow), &self.form.table, GroupId(0), self.entry).keyed(&self.form)
+    }
+    /// The sentence the focused row states beside the table ([`row_sentence`]).
+    fn sentence(&self) -> Cow<'_, str> {
+        row_sentence(self.state.kind, self.form.selected_id(), &self.copy, !self.state.io.status.is_empty(), self.state.direct_play, &self.whose.1)
     }
     fn focus(&self, fx: &mut Effects<'_, InnerHost>) {
         let key = self.form.key_at(self.form.table.sel.max(0) as usize).map_or(0, |k| k.0);
@@ -419,26 +462,30 @@ impl PreferencesPage {
     }
     /// Rebuild the field list from the confirmed values, keeping the row the cursor is on by identity.
     fn rebuild(&mut self, keep: Option<RowId>) {
+        self.state.marker_prefs = self.marker_prefs;
         self.state.quality = plx_media::route::quality();
         self.state.direct_play = plx_media::route::direct_play_mode();
-        self.look = (plx_media::route::subtitle_size(), plx_media::route::subtitle_position(), plx_media::route::hdr_overlay_brightness());
+        self.look = (plx_media::route::subtitle_size(), plx_media::route::subtitle_position(), plx_media::player::subtitle_tone(), plx_media::route::hdr_overlay_brightness());
         self.next_episode = plx_media::route::next_episode_mode();
         self.deck_press = plx_media::route::deck_press();
         self.skip_interval = plx_media::route::skip_interval();
         self.instant_dpad_seeking = plx_media::route::instant_dpad_seeking();
+        self.uri_engine = plx_media::route::uri_engine();
         self.dolby_vision = plx_media::route::dolby_vision_mode();
         self.whose = Whose::now();
         self.copy = copy_text(Subject::Page(self.state.kind), &self.state.io.status, self.state.direct_play, &self.whose.1).into_owned();
         let inputs = FieldListInputs {
             kind: self.state.kind, quality: self.state.quality, direct_play: self.state.direct_play,
             prefs: self.txn.prefs(), busy: self.state.io.busy, show_retry: !self.state.io.status.is_empty(),
-            read_only: self.whose.1.read_only(self.state.kind),
+            read_only: self.whose.1.read_only(), marker_prefs: self.marker_prefs,
         };
         self.state.values = fields_of(&inputs).iter()
-            .map(|&f| field_readout(f, inputs.quality, inputs.direct_play, inputs.prefs)).collect();
-        self.form.table.compact = false; self.form.table.header_ink = theme::TEXT_READING; self.form.table.list_focused = true;
+            .map(|&f| field_readout_with_marker(f, inputs.quality, inputs.direct_play, inputs.prefs, inputs.marker_prefs)).collect();
+        self.form.table.compact = false; self.form.table.board_metrics(true); self.form.table.header_ink = theme::TEXT_READING; self.form.table.list_focused = true;
         self.form.set(field_form(&inputs), keep.as_ref());
         self.state.selected = self.form.key_at(self.form.table.sel.max(0) as usize).map_or(0, |k| k.0);
+        let sentence = self.sentence().into_owned();
+        self.follow.follow(&sentence);
     }
     fn rebuild_keeping(&mut self) {
         let keep = self.form.selected_id().copied();
@@ -458,27 +505,84 @@ impl PreferencesPage {
     }
 }
 
-/// Which fields `kind`'s list shows: Audio & Subtitles has none until a snapshot has loaded.
-fn fields_of(inputs: &FieldListInputs<'_>) -> &'static [PickerKind] {
-    match inputs.kind {
-        Kind::Playback => &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::HdrOverlay, PickerKind::NextEpisode, PickerKind::DeckPress, PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::DolbyVision],
-        Kind::AudioSubtitles if inputs.prefs.is_some() => &[PickerKind::AudioLanguage, PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles],
-        _ => &[],
+/// **The groups of a field-list page** (Settings v2), in the order the page draws them: each is its
+/// header and the fields it can show. Video & playback is Video, Player and Up next; Audio &
+/// subtitles is Audio and Subtitles (both from the Plex account) and Look (this app's own).
+fn groups_of(kind: Kind) -> [(&'static str, &'static [PickerKind]); 3] {
+    use plx_platform::i18n::msg;
+    match kind {
+        Kind::Playback => [
+            (msg::settings_playback_group_video(), &[PickerKind::Quality, PickerKind::DirectPlay, PickerKind::DolbyVision, PickerKind::UriEngine]),
+            (msg::settings_playback_group_player(), &[PickerKind::SkipInterval, PickerKind::InstantDpadSeeking, PickerKind::HdrOverlay, PickerKind::IntroSkip, PickerKind::CreditsSkip]),
+            (msg::settings_playback_group_up_next(), &[PickerKind::NextEpisode, PickerKind::DeckPress]),
+        ],
+        Kind::AudioSubtitles => [
+            (msg::settings_audio_group_audio(), &[PickerKind::AudioLanguage]),
+            (msg::settings_audio_group_subtitles(), &[PickerKind::SubtitleMode, PickerKind::SubtitleLanguage, PickerKind::ForcedSubtitles]),
+            (msg::settings_audio_group_look(), &[PickerKind::SubtitleSize, PickerKind::SubtitlePosition, PickerKind::SubtitleColor]),
+        ],
     }
 }
+
+/// Whether the page lists `field` now: a marker skip only when the marker prefs are granted, an
+/// account field (Audio & subtitles' first two groups) only once a snapshot has loaded, and the
+/// Look rows (this app's own, so they never wait for the account) once the page has settled, with
+/// its rows or its Retry (a failed load): a page still loading lists nothing, so the first landing
+/// seats its top row.
+fn shown(field: PickerKind, inputs: &FieldListInputs<'_>) -> bool {
+    match field {
+        PickerKind::SubtitleSize | PickerKind::SubtitlePosition | PickerKind::SubtitleColor => inputs.prefs.is_some() || (inputs.show_retry && !inputs.busy),
+        PickerKind::IntroSkip => inputs.marker_prefs.intro_granted,
+        PickerKind::CreditsSkip => inputs.marker_prefs.credits_granted,
+        PickerKind::AudioLanguage | PickerKind::SubtitleMode | PickerKind::SubtitleLanguage | PickerKind::ForcedSubtitles => inputs.prefs.is_some(),
+        _ => true,
+    }
+}
+
+/// Which fields `kind`'s list shows, in page order.
+fn fields_of(inputs: &FieldListInputs<'_>) -> Vec<PickerKind> {
+    groups_of(inputs.kind).into_iter().flat_map(|(_, fields)| fields.iter().copied()).filter(|f| shown(*f, inputs)).collect()
+}
+
+/// **The sentence a field-list row states beside the table** (Settings v2). Pure: a function of the
+/// focused row, the page's own sentence and the facts that change what a row means.
+///
+/// * a status (loading, a failed save) is the page's, which holds it, whatever row has focus;
+/// * the rows this app owns per profile say, with nobody seated, that a profile has to be chosen
+///   (Playback's page sentence says so itself);
+/// * a Playback row, and the Look group, state their own explanation (the one their picker opens
+///   on); Default quality, overridden by Force Direct Play, says so first;
+/// * the account rows (Audio, Subtitles), the Retry button and the Player HUD row have none of their
+///   own: the page's sentence.
+fn row_sentence<'a>(kind: Kind, id: Option<&RowId>, page: &'a str, status: bool, direct_play: DirectPlayMode, whose: &Whose) -> Cow<'a, str> {
+    use plx_platform::i18n::msg;
+    let Some(RowId::Field(field)) = id else { return Cow::Borrowed(page) };
+    if field.is_account() || status { return Cow::Borrowed(page); }
+    if *whose == Whose::Nobody {
+        return Cow::Borrowed(if kind == Kind::Playback { page } else { msg::settings_playback_unseated() });
+    }
+    if *field == PickerKind::Quality && direct_play == DirectPlayMode::Forced {
+        return Cow::Owned(format!("{} {}", msg::settings_playback_overridden(), field.copy()));
+    }
+    Cow::Borrowed(field.copy())
+}
+
 /// `PickerKind`'s current [`Value`] from the two locally-saved settings plus the account preferences, if
 /// loaded. Free rather than a page method so [`field_section`] needs no page and no globals.
 fn resolve_value(field: PickerKind, quality: Quality, direct_play: DirectPlayMode, prefs: Option<&AudioPreferences>) -> Value {
     match field {
+        PickerKind::IntroSkip | PickerKind::CreditsSkip => unreachable!("marker fields require the frame publication"),
         PickerKind::Quality => Value::Quality(quality),
         PickerKind::DirectPlay => Value::DirectPlay(direct_play),
         PickerKind::SubtitleSize => Value::SubtitleSize(plx_media::route::subtitle_size()),
         PickerKind::SubtitlePosition => Value::SubtitlePosition(plx_media::route::subtitle_position()),
+        PickerKind::SubtitleColor => Value::SubtitleTone(plx_media::player::subtitle_tone()),
         PickerKind::HdrOverlay => Value::HdrOverlay(plx_media::route::hdr_overlay_brightness()),
         PickerKind::NextEpisode => Value::NextEpisode(plx_media::route::next_episode_mode()),
         PickerKind::DeckPress => Value::DeckPress(plx_media::route::deck_press()),
         PickerKind::SkipInterval => Value::SkipInterval(plx_media::route::skip_interval()),
         PickerKind::InstantDpadSeeking => Value::InstantDpadSeeking(plx_media::route::instant_dpad_seeking()),
+        PickerKind::UriEngine => Value::UriEngine(plx_media::route::uri_engine()),
         PickerKind::DolbyVision => Value::DolbyVision(plx_media::route::dolby_vision_mode()),
         PickerKind::UiResolution => Value::UiResolution(plx_plex::plex::session::peek().ui_resolution()),
         // A deprecated code (`pb`) resolves to its replacement so the picker checks that entry.
@@ -491,6 +595,7 @@ fn resolve_value(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
 /// `PickerKind`'s picker options.
 fn field_options(field: PickerKind, quality: Quality, direct_play: DirectPlayMode, prefs: Option<&AudioPreferences>) -> Vec<(String, Value)> {
     match field {
+        PickerKind::IntroSkip | PickerKind::CreditsSkip => unreachable!("marker options require a frame publication"),
         PickerKind::Quality => plx_media::route::available_quality_ladder().iter()
             .map(|q| (q.label().into(), Value::Quality(*q))).collect(),
         PickerKind::DirectPlay => [DirectPlayMode::Auto, DirectPlayMode::Forced, DirectPlayMode::Disabled]
@@ -499,6 +604,8 @@ fn field_options(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
             .map(|s| (subtitle_size_label(s).into(), Value::SubtitleSize(s))).collect(),
         PickerKind::SubtitlePosition => SubtitlePosition::LADDER.into_iter()
             .map(|p| (subtitle_position_label(p).into(), Value::SubtitlePosition(p))).collect(),
+        PickerKind::SubtitleColor => SubtitleTone::LADDER.into_iter()
+            .map(|t| (subtitle_tone_label(t).into(), Value::SubtitleTone(t))).collect(),
         PickerKind::HdrOverlay => HdrOverlayBrightness::LADDER.into_iter()
             .map(|b| (hdr_overlay_label(b).into(), Value::HdrOverlay(b))).collect(),
         PickerKind::NextEpisode => NextEpisodeMode::LADDER.into_iter()
@@ -507,6 +614,8 @@ fn field_options(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
             .map(|m| (deck_press_label(m).into(), Value::DeckPress(m))).collect(),
         PickerKind::InstantDpadSeeking => InstantDpadSeeking::LADDER.into_iter()
             .map(|m| (instant_dpad_seeking_label(m).into(), Value::InstantDpadSeeking(m))).collect(),
+        PickerKind::UriEngine => UriEngine::LADDER.into_iter()
+            .map(|m| (uri_engine_label(m).into(), Value::UriEngine(m))).collect(),
         PickerKind::DolbyVision => DolbyVisionMode::LADDER.into_iter()
             .map(|m| (dolby_vision_label(m).into(), Value::DolbyVision(m))).collect(),
         PickerKind::SkipInterval => SkipInterval::LADDER.into_iter()
@@ -536,12 +645,15 @@ fn field_options(field: PickerKind, quality: Quality, direct_play: DirectPlayMod
 fn field_readout(field: PickerKind, quality: Quality, direct_play: DirectPlayMode, prefs: Option<&AudioPreferences>) -> String {
     match field {
         PickerKind::DirectPlay => direct_play_readout(direct_play).into(),
+        // Force Direct Play plays the original file whatever this says (the row's sentence tells it).
+        PickerKind::Quality if direct_play == DirectPlayMode::Forced => plx_platform::i18n::msg::settings_playback_overridden_value().into(),
         PickerKind::ForcedSubtitles => forced_readout(prefs.map_or(0, |p| p.subtitle_forced)).into(),
         // Only the foreign-audio mode has a short form (es does not fit beside the label); the
         // other two modes show the picker's own label.
         PickerKind::SubtitleMode if prefs.is_some_and(|p| p.subtitle_mode == 1) => plx_platform::i18n::msg::settings_audio_foreign_short().into(),
         PickerKind::SubtitleSize => subtitle_size_label(plx_media::route::subtitle_size()).into(),
         PickerKind::SubtitlePosition => subtitle_position_label(plx_media::route::subtitle_position()).into(),
+        PickerKind::SubtitleColor => subtitle_tone_label(plx_media::player::subtitle_tone()).into(),
         PickerKind::HdrOverlay => hdr_overlay_label(plx_media::route::hdr_overlay_brightness()).into(),
         _ => {
             let current = resolve_value(field, quality, direct_play, prefs);
@@ -563,32 +675,47 @@ struct FieldListInputs<'a> {
     show_retry: bool,
     /// The field rows are shown but cannot be opened: no profile is seated to own a pick.
     read_only: bool,
+    marker_prefs: MarkerPrefsView,
 }
 /// The page's field list as a [`Form`]: each field a `Nav` item onto its picker page, plus the
 /// Audio & Subtitles Retry button, built from [`FieldListInputs`] alone.
 fn field_form(inputs: &FieldListInputs<'_>) -> Form<RowId, Action, SettingsPage> {
-    let mut section = FormSection::new("");
-    for &field in fields_of(inputs) {
-        let value = field_readout(field, inputs.quality, inputs.direct_play, inputs.prefs);
-        let mut row = Row::new(field.title()).value(&value).chevron(true).dim(inputs.busy);
-        if field == PickerKind::Quality && inputs.direct_play == DirectPlayMode::Forced {
-            row = row.detail(plx_platform::i18n::msg::settings_playback_overridden());
+    use plx_platform::i18n::msg;
+    let mut form = Form::new();
+    for (index, (header, fields)) in groups_of(inputs.kind).into_iter().enumerate() {
+        // The Audio & subtitles Retry button belongs to the account groups (the first two), so it
+        // stands after them, ahead of Look.
+        if inputs.kind == Kind::AudioSubtitles && index == 2 {
+            form = form.section(FormSection::new("").visible(!inputs.busy && inputs.show_retry).item(
+                RowId::Retry, RowKind::Button, Action::Retry,
+                Row::new(msg::settings_audio_retry()).detail(msg::settings_audio_retry_detail())));
         }
-        if field == PickerKind::AudioLanguage && inputs.prefs.is_some_and(|p| p.auto_select_audio == Some(false)) {
-            row = row.detail(plx_platform::i18n::msg::settings_audio_selection_off());
+        let mut section = FormSection::new(header).visible(fields.iter().any(|f| shown(*f, inputs)) || (inputs.kind == Kind::Playback && index == 1));
+        for &field in fields.iter().filter(|f| shown(**f, inputs)) {
+            let value = field_readout_with_marker(field, inputs.quality, inputs.direct_play, inputs.prefs, inputs.marker_prefs);
+            let mut row = Row::new(field.title()).value(&value).chevron(true).dim(inputs.busy);
+            // A status the table states itself: it has to stay visible beside the row.
+            if field == PickerKind::AudioLanguage && inputs.prefs.is_some_and(|p| p.auto_select_audio == Some(false)) {
+                row = row.detail(msg::settings_audio_selection_off());
+            }
+            let account = field.is_account();
+            section = section.item(RowId::Field(field), RowKind::Nav(SettingsPage::Picker(field)), Action::Open, row)
+                .disabled(inputs.read_only && !account);
         }
-        section = section.item(RowId::Field(field), RowKind::Nav(SettingsPage::Picker(field)), Action::Open, row)
-            .disabled(inputs.read_only);
+        // The Player HUD page closes the Player group.
+        if inputs.kind == Kind::Playback && index == 1 {
+            section = section.item(RowId::PlayerHud, RowKind::Nav(SettingsPage::PlayerHud), Action::Open,
+                Row::new(msg::settings_hud_title()).chevron(true).dim(inputs.busy))
+                .disabled(inputs.read_only);
+        }
+        form = form.section(section);
     }
-    section = section.item_if(inputs.kind == Kind::AudioSubtitles && !inputs.busy && inputs.show_retry,
-        RowId::Retry, RowKind::Button, Action::Retry,
-        Row::new(plx_platform::i18n::msg::settings_audio_retry()).detail(plx_platform::i18n::msg::settings_audio_retry_detail()));
-    Form::new().section(section)
+    form
 }
 fn mode_label(mode: DirectPlayMode) -> &'static str {
     match mode { DirectPlayMode::Auto => plx_platform::i18n::msg::settings_playback_auto(), DirectPlayMode::Forced => plx_platform::i18n::msg::settings_playback_forced(), DirectPlayMode::Disabled => plx_platform::i18n::msg::settings_playback_disabled() }
 }
-use plx_appkit::track_menu::{subtitle_position_label, subtitle_size_label};
+use plx_appkit::track_menu::{subtitle_position_label, subtitle_size_label, subtitle_tone_label};
 fn hdr_overlay_label(brightness: HdrOverlayBrightness) -> &'static str {
     match brightness {
         HdrOverlayBrightness::Full => plx_platform::i18n::msg::settings_playback_hdr_overlay_full(),
@@ -607,6 +734,12 @@ fn deck_press_label(mode: DeckPress) -> &'static str {
     match mode {
         DeckPress::Details => plx_platform::i18n::msg::settings_playback_deck_press_details(),
         DeckPress::Play => plx_platform::i18n::msg::settings_playback_deck_press_play(),
+    }
+}
+fn uri_engine_label(engine: UriEngine) -> &'static str {
+    match engine {
+        UriEngine::Off => plx_platform::i18n::msg::settings_playback_uri_engine_off(),
+        UriEngine::On => plx_platform::i18n::msg::settings_playback_uri_engine_on(),
     }
 }
 fn instant_dpad_seeking_label(mode: InstantDpadSeeking) -> &'static str {
@@ -654,6 +787,15 @@ fn forced_readout(value: i64) -> &'static str {
 impl Machine<InnerHost> for PreferencesPage {
     type Ev = ScreenEvent<InnerHost>;
     fn step(&mut self, ev: &Self::Ev, cx: &Cx<'_, InnerHost>, fx: &mut Effects<'_, InnerHost>) -> Handled {
+        let marker_prefs = cx.views.marker_prefs;
+        if marker_prefs != self.marker_prefs {
+            self.marker_prefs = marker_prefs;
+            self.rebuild_keeping();
+            fx.invalidate(plx_machine::present::Provenance::Input);
+        }
+        if matches!(ev, ScreenEvent::Tick(_)) && self.state.kind == Kind::Playback && marker_prefs.needs_refresh {
+            fx.push(Fx::App(AppFx::Preferences(PreferenceCmd::EnsureMarkerAccess)));
+        }
         match ev {
             ScreenEvent::Enter(_) => {
                 // A return from a picker: its save may have confirmed a new snapshot.
@@ -672,11 +814,12 @@ impl Machine<InnerHost> for PreferencesPage {
                 let landed = self.txn.poll(&mut self.state.io, fx) != Landed::Nothing;
                 if landed || stale || started || adopted || self.state.quality != plx_media::route::quality()
                     || self.state.direct_play != plx_media::route::direct_play_mode()
-                    || self.look != (plx_media::route::subtitle_size(), plx_media::route::subtitle_position(), plx_media::route::hdr_overlay_brightness())
+                    || self.look != (plx_media::route::subtitle_size(), plx_media::route::subtitle_position(), plx_media::player::subtitle_tone(), plx_media::route::hdr_overlay_brightness())
                     || self.next_episode != plx_media::route::next_episode_mode()
                     || self.deck_press != plx_media::route::deck_press()
                     || self.skip_interval != plx_media::route::skip_interval()
                     || self.instant_dpad_seeking != plx_media::route::instant_dpad_seeking()
+                    || self.uri_engine != plx_media::route::uri_engine()
                     || self.dolby_vision != plx_media::route::dolby_vision_mode()
                     || self.whose.0 != plx_plex::plex::session::current_gen() {
                     self.rebuild_keeping();
@@ -688,12 +831,15 @@ impl Machine<InnerHost> for PreferencesPage {
                     }
                     fx.invalidate(plx_machine::present::Provenance::Landing(MachineId::Session));
                 }
-                self.form.table.update(t.dt(), RouteLayout::screen().sectioned_table().h);
+                self.form.table.update(t.dt(), RouteLayout::settings_page().sectioned_table().h);
+                self.follow.update(t.dt());
                 Handled::Yes
             }
             ScreenEvent::FocusMoved { to, .. } => {
                 form_focus(&mut self.form, to.elem);
                 self.state.selected = self.form.key_at(self.form.table.sel.max(0) as usize).map_or(0, |k| k.0);
+                let sentence = self.sentence().into_owned();
+                self.follow.follow(&sentence);
                 Handled::Yes
             }
             ScreenEvent::Activate(key) => { self.activate(*key, fx); Handled::Yes }
@@ -739,7 +885,7 @@ impl Screen<InnerHost> for PreferencesPage {
 pub fn nav_items_for_test(kind: Kind, prefs: Option<&AudioPreferences>) -> Vec<(u32, SettingsPage)> {
     let mut form: FormTable<RowId, Action, SettingsPage> = FormTable::new(BAND);
     form.set(field_form(&FieldListInputs { kind, quality: Quality::Original, direct_play: DirectPlayMode::Auto,
-        prefs, busy: false, show_retry: false, read_only: false }), None);
+        prefs, busy: false, show_retry: false, marker_prefs: Default::default(), read_only: false }), None);
     (0..form.table.n_rows() as usize).filter_map(|i| match form.binding_at(i)?.kind.clone() {
         RowKind::Nav(dest) => Some((form.key_at(i)?.0, dest)),
         _ => None,
@@ -753,3 +899,42 @@ mod tests;
 #[cfg(test)]
 #[path = "preferences_text_fit_tests.rs"]
 mod text_fit_tests;
+
+fn marker_label(mode: MarkerSkipMode) -> &'static str {
+    match mode {
+        MarkerSkipMode::Disabled => plx_platform::i18n::msg::settings_playback_disabled(),
+        MarkerSkipMode::Manual => plx_platform::i18n::msg::settings_playback_marker_manual(),
+        MarkerSkipMode::Automatic => plx_platform::i18n::msg::settings_playback_marker_automatic(),
+    }
+}
+fn resolve_with_marker(field: PickerKind, quality: Quality, direct_play: DirectPlayMode,
+    prefs: Option<&AudioPreferences>, marker: MarkerPrefsView) -> Value {
+    match field {
+        PickerKind::IntroSkip => Value::IntroSkip(marker.intro, marker.scope),
+        PickerKind::CreditsSkip => Value::CreditsSkip(marker.credits, marker.scope),
+        _ => resolve_value(field, quality, direct_play, prefs),
+    }
+}
+fn options_with_marker(field: PickerKind, quality: Quality, direct_play: DirectPlayMode,
+    prefs: Option<&AudioPreferences>, marker: MarkerPrefsView) -> Vec<(String, Value)> {
+    let kind = match field { PickerKind::IntroSkip => Some(plx_data::metadata::MarkerKind::Intro),
+        PickerKind::CreditsSkip => Some(plx_data::metadata::MarkerKind::Credits), _ => None };
+    if let Some(kind) = kind {
+        if !marker.granted(kind) { return Vec::new(); }
+        return MarkerSkipMode::LADDER.into_iter().map(|mode| (marker_label(mode).into(),
+            if kind == plx_data::metadata::MarkerKind::Intro { Value::IntroSkip(mode, marker.scope) }
+            else { Value::CreditsSkip(mode, marker.scope) })).collect();
+    }
+    field_options(field, quality, direct_play, prefs)
+}
+fn field_readout_with_marker(field: PickerKind, quality: Quality, direct_play: DirectPlayMode,
+    prefs: Option<&AudioPreferences>, marker: MarkerPrefsView) -> String {
+    match field { PickerKind::IntroSkip => marker_label(marker.intro).into(),
+        PickerKind::CreditsSkip => marker_label(marker.credits).into(),
+        _ => field_readout(field, quality, direct_play, prefs) }
+}
+
+fn write_marker_prefs(c: &mut Canon, view: MarkerPrefsView) {
+    c.u64(view.scope).bool(view.needs_refresh).bool(view.intro_granted).bool(view.credits_granted)
+        .u8(view.intro.index()).u8(view.credits.index());
+}

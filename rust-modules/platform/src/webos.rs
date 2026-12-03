@@ -3,7 +3,7 @@
 //!
 //! # Why the app needs to know, when it never did before
 //!
-//! Until now the only thing it asked was "does `libAcbAPI` exist" (`starfish.c`'s `vp_mode`), which
+//! Until now the only thing it asked was "does `libAcbAPI` exist" (`video_plane.c`'s `vp_mode`), which
 //! splits the world at exactly webOS 5.0 and nowhere else. That was enough while 4.x was the only
 //! target. It is not enough now: Kodi — which plays video on 5, 6 and 10 — carries gates at
 //! `>= 6` (audio re-setup) and `< 11` / `>= 11` (a seek fallback, a changed signature), and with a
@@ -39,6 +39,8 @@ use crate::tv::device::{Hardware, Info, NyxFile};
 pub mod jail_repair;
 pub mod caps;
 pub mod toast;
+#[cfg(all(not(feature = "hostsim"), not(test)))]
+pub mod video_sink;
 
 const OS_INFO: &str = "/var/run/nyx/os_info.json";
 
@@ -459,7 +461,7 @@ pub fn system_locale() -> crate::tv::LocaleReply {
 
 /// What the settings service says about the active sound output; `tv::sound` owns the parse and the
 /// log line. The caller is the player's Load thread (never the frame thread), once per PCM Load, only on
-/// a stack whose lead follows the output (`liblxa`, `audiosink_new`; see `player::engine::pcm_lead_plan`);
+/// a stack whose lead follows the output (`liblxa`, `audiosink_new`; see `plx_play_feed::pcm_lead::pcm_lead_plan`);
 /// other stacks never ask. The Load waits for it.
 ///
 /// **What 300 ms bounds, and what it does not.** It bounds the call: a healthy round trip is tens of
@@ -560,12 +562,22 @@ pub fn bind_window(win: *mut std::os::raw::c_void) {
 #[cfg(any(feature = "hostsim", test, feature = "test-support"))]
 pub fn bind_window(_win: *mut std::os::raw::c_void) {}
 
+/// The URI media pipe the port installs (`tv::Port::uri_media`): the explicitly enabled bus
+/// worker on the television, or `NoUriMedia` in a feature-off build, simulator or test.
+/// This does not select the URI playback route.
+#[cfg(all(feature = "uri-transport", not(feature = "hostsim"), not(any(test, feature = "test-support"))))]
+pub const URI_MEDIA: &dyn crate::tv::uri::UriMedia = &ls2::uri::Transport;
+
+#[cfg(not(all(feature = "uri-transport", not(feature = "hostsim"), not(any(test, feature = "test-support")))))]
+pub const URI_MEDIA: &dyn crate::tv::uri::UriMedia = &crate::tv::uri::NoUriMedia;
+
 /// One LS2 request/reply, on the calling thread.
 ///
-/// **The one LS2 client this process has**, shared by every caller that speaks to the bus from
-/// this application: [`super::launch_home`] (one 600 ms call on the SDL main thread) and
-/// `keymanager::platform::Client` (a registration kept alive across begin → finish, 4 s budget).
-/// Until 2026-09-04 it was two private copies, both registering with
+/// **The one LS2 client the frame-thread callers share**, [`super::launch_home`] (one 600 ms call
+/// on the SDL main thread) and `keymanager::platform::Client` (a registration kept alive across
+/// begin → finish, 4 s budget). An explicitly enabled URI transport runs a separate client on
+/// its own thread (`ls2::uri`).
+/// Until 2026-09-04 that client was two private copies, both registering with
 /// `LSRegisterApplicationService(NULL, app_id)`, and on this set that registration is REFUSED:
 /// `ls-hubd LSHUB_ROLE_FILE: Can not find service "" permissions for executable ".../plxnative"`
 /// once per root press, the app logging `stage=register after 2ms` having freed the LSError
@@ -578,14 +590,18 @@ pub fn bind_window(_win: *mut std::os::raw::c_void) {}
 ///
 /// | registration | answer |
 /// |---|---|
-/// | `LSRegisterApplicationService(app_id, app_id)` | `-1028 Attempted to register for a service name that already exists` — this PROCESS already holds the app id: `ls-monitor -l` lists it beside an anonymous client, both ours, from boot; ACB is the one component handed the app id (`AcbAPI_initialize`, `player::acb_init` at boot) |
+/// | `LSRegisterApplicationService(app_id, app_id)` | `-1028 Attempted to register for a service name that already exists` — this PROCESS already holds the app id: `ls-monitor -l` lists it beside an anonymous client, both ours, from boot; ACB is the one component handed the app id (`AcbAPI_initialize`, the app's `adapters::backends::acb_init` at boot) |
 /// | `LSRegisterApplicationService(NULL, app_id)` | `-1027 Invalid permissions for (null)` — the `""` name has no permissions entry |
 /// | **`LSRegister(NULL)`** | registered, and `com.webos.applicationManager/getForegroundAppInfo` answered it |
 ///
-/// So every caller registers as a plain anonymous client, [`register`]. The role file still
-/// decides what such a client may CALL — the probe proves SAM's read-only method; `launch_home`
-/// grades the reply of the one that matters — and the hub's refusal, when there is one, travels
-/// in [`RegisterFail`] to the caller's log line instead of being freed. Anonymous clients do not
+/// Ordinary frame-thread callers register as plain anonymous clients, [`register`]. The
+/// feature-gated URI worker (`ls2::uri`) owns its own handle and thread and registers as the shape its
+/// caller gives it: `com.webos.media.client.plxprobe` first, preserving the probe's measured identity, then
+/// the anonymous client (`play-uri`'s `register_ladder`, which both the probe and the product driver ask).
+/// The role file still decides what such a client may
+/// CALL — the probe proves SAM's read-only method; `launch_home` grades the reply of the one that
+/// matters — and the hub's refusal, when there is one, travels in [`RegisterFail`] to the
+/// caller's log line instead of being freed. Anonymous clients do not
 /// collide with each other, so nothing here is serialised; a registration lives for one caller's
 /// use and is unregistered on drop, as both copies always did.
 #[cfg(all(not(feature = "hostsim"), not(any(test, feature = "test-support"))))]
@@ -593,6 +609,10 @@ pub mod ls2 {
     use std::ffi::{CStr, CString};
     use std::os::raw::{c_char, c_int, c_void};
     use std::time::{Duration, Instant};
+
+    /// The explicitly enabled URI transport: a worker that owns its own bus handle.
+    #[cfg(feature = "uri-transport")]
+    pub(super) mod uri;
 
     /// How long [`call_once`] waits for SAM's reply.
     ///
@@ -633,6 +653,18 @@ pub mod ls2 {
         fn LSGmainContextAttach(
             handle: *mut c_void,
             context: *mut c_void,
+            error: *mut LSError,
+        ) -> bool;
+        /// `LSCall`: the call that keeps its token and delivers EVERY message the callee sends on
+        /// it. The URI transport's subscription needs that; every other caller wants one reply.
+        #[cfg(feature = "uri-transport")]
+        fn LSCall(
+            handle: *mut c_void,
+            uri: *const c_char,
+            payload: *const c_char,
+            callback: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> bool,
+            context: *mut c_void,
+            token: *mut libc::c_ulong,
             error: *mut LSError,
         ) -> bool;
         fn LSCallOneReply(
@@ -706,13 +738,25 @@ pub mod ls2 {
         }
     }
 
-    /// Why there is no registration: the STAGE (`app-id`, `glib-context`, `register`, `attach`)
-    /// and, when the hub gave one, its own message.
+    /// Registration failure and its stage. `register-unregister` / `attach-unregister` retain
+    /// unresolved handles and contexts; other stages have confirmed cleanup.
     #[derive(Debug)]
     pub enum RegisterFail {
         Setup { stage: &'static str, detail: String,
             #[allow(dead_code)] // Numeric diagnostics are consumed by the ARM helper activation path.
             code: Option<i32> },
+    }
+
+    impl RegisterFail {
+        #[cfg(feature = "uri-transport")]
+        fn uri_diagnostic(&self) -> (&'static str, Option<i32>) {
+            match self { Self::Setup {stage, code, ..} => (*stage, *code) }
+        }
+
+        #[cfg(feature = "uri-transport")]
+        fn release_confirmed(&self) -> bool {
+            !matches!(self, Self::Setup { stage: "attach-unregister" | "register-unregister", .. })
+        }
     }
 
     impl std::fmt::Display for RegisterFail {
@@ -739,6 +783,13 @@ pub mod ls2 {
     /// Register as a plain anonymous client — the one shape the hub accepts from this process
     /// (module doc) — on a private glib context.
     pub fn register() -> Result<Registration, RegisterFail> {
+        register_as(None)
+    }
+
+    /// [`register`] under `name`, or anonymously for `None`. The named shape is the URI
+    /// transport's first rung (`uri`; the order is `play-uri`'s `register_ladder`): a name the Developer
+    /// Mode role file grants outbound permission to.
+    pub fn register_as(name: Option<&CStr>) -> Result<Registration, RegisterFail> {
         let mut error: LSError = unsafe { std::mem::zeroed() };
         unsafe { LSErrorInit(&mut error) };
         let context = unsafe { g_main_context_new() };
@@ -750,16 +801,16 @@ pub mod ls2 {
             });
         }
         let mut handle = std::ptr::null_mut();
-        let registered = unsafe { LSRegister(std::ptr::null(), &mut handle, &mut error) };
+        let registered = unsafe { LSRegister(name.map_or(std::ptr::null(), CStr::as_ptr), &mut handle, &mut error) };
         if !registered || handle.is_null() {
             let code = Some(error.error_code);
             let detail = error_text(&error);
-            unsafe {
-                LSErrorFree(&mut error);
-                g_main_context_unref(context);
-            }
+            reset(&mut error);
+            let released = handle.is_null() || unsafe { LSUnregister(handle, &mut error) };
+            unsafe { LSErrorFree(&mut error) };
+            if released { unsafe { g_main_context_unref(context) }; }
             return Err(RegisterFail::Setup {
-                stage: "register",
+                stage: if released { "register" } else { "register-unregister" },
                 detail, code,
             });
         }
@@ -768,13 +819,12 @@ pub mod ls2 {
             let code = Some(error.error_code);
             let detail = error_text(&error);
             reset(&mut error);
-            unsafe {
-                LSUnregister(handle, &mut error);
-                LSErrorFree(&mut error);
-                g_main_context_unref(context);
-            }
+            let released = unsafe { LSUnregister(handle, &mut error) };
+            unsafe { LSErrorFree(&mut error) };
+            if released { unsafe { g_main_context_unref(context) }; }
+            // Failed cleanup leaves the handle and context alive. URI ownership must quarantine.
             return Err(RegisterFail::Setup {
-                stage: "attach",
+                stage: if released { "attach" } else { "attach-unregister" },
                 detail, code,
             });
         }
@@ -782,23 +832,35 @@ pub mod ls2 {
         Ok(Registration { handle, context })
     }
 
-    impl Drop for Registration {
-        fn drop(&mut self) {
+    impl Registration {
+        /// Unregister and free the context. `false` when the hub refused: the handle is then still
+        /// attached to the context, which is leaked rather than freed under it, so anything its
+        /// callbacks point at must stay valid too. Idempotent: once it has succeeded, a second
+        /// call (and the drop after it) does nothing.
+        fn unregister(&mut self) -> bool {
+            if self.handle.is_null() {
+                return true;
+            }
             let mut error: LSError = unsafe { std::mem::zeroed() };
             unsafe { LSErrorInit(&mut error) };
             let unregistered = unsafe { LSUnregister(self.handle, &mut error) };
             if unregistered {
                 unsafe { g_main_context_unref(self.context) };
+                self.handle = std::ptr::null_mut();
             } else {
                 // A handle that would not unregister is still attached to this context, so the
                 // context is leaked rather than freed under it — a bounded leak, once per failed
                 // teardown, against a use-after-free (Codex review, 2026-09-04).
-                plx_base::eventlog::log(&format!(
-                    "ls2: unregister refused — leaking its glib context ({})",
-                    error_text(&error)
-                ));
+                plx_base::eventlog::log("ls2: unregister refused — retaining its glib context");
             }
             unsafe { LSErrorFree(&mut error) };
+            unregistered
+        }
+    }
+
+    impl Drop for Registration {
+        fn drop(&mut self) {
+            self.unregister();
         }
     }
 

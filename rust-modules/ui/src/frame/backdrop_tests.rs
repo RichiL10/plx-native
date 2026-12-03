@@ -267,13 +267,10 @@ fn recording_painters_do_not_declare_live_glass_or_underlay_damage() {
 }
 
 #[test]
-fn content_at_or_above_the_surfaces_band_is_never_recorded() {
-    // The `nav.modals.surfaces` draw loop (Settings/AccountMenu/ItemMenu/About's own content,
-    // `dispatch.rs::draw_with`) is not gated by `host_render`/`PagePlan`, so it walks fully on
-    // every discovered frame — but nothing reads a `Paint` recorded at or above `Z::surface(0)`
-    // (the one glass there, a menu's own, reads the prefix BELOW it), so recording what it
-    // declares was pure cost for data nothing reads. This is the modal-100 /
-    // push-100 stress-bench regression's second cause (see docs/backdrop-blur-profiling.md).
+fn the_cheap_discovery_walk_does_not_record_unrequested_surface_content() {
+    // The initial traversal skips modal primitive arguments. `discover_with` repeats only
+    // when current-frame live glass actually needs a surface prefix; ordinary Settings and
+    // frozen menus keep this fast path (the modal stress-bench regression's constraint).
     let _guard = plx_base::testlock::serial();
     let sources = Rc::new(RefCell::new(Sources::default()));
     sources.borrow_mut().begin(vec![]);
@@ -1036,6 +1033,7 @@ fn the_wash_term_follows_the_ink_ramp_laid_over_the_wash() {
         rect: [0.0, 100.0, 1920.0, 400.0],
         ink: [0.0, 0.0, 0.0],
         ink_a,
+        scrim: plx_gfx::gfx::scrim::GroundShade::NONE,
     };
     assert!(g(0.0, [0.0; 2]).delta(&g(0.0, [0.0; 2])).is_none(), "same wash, no term");
     assert!(g(3.0, [0.25; 2]).delta(&g(0.0, [0.0; 2])).is_none(), "another ink is another source");
@@ -1070,8 +1068,8 @@ fn an_inked_wash_strip_is_deferred_and_its_ramp_keys_the_source() {
     let strips = |step: f32, foot: f32| {
         move |p: crate::Painter| {
             let ink = [0.02, 0.02, 0.03, 1.0];
-            p.ambient_inked(Rect::new(0.0, 0.0, 1920.0, 400.0), wash_at(step), (ink, [0.0, foot]), false);
-            p.ambient_inked(Rect::new(0.0, 400.0, 1920.0, 680.0), wash_at(step), (ink, [foot, 0.6]), false);
+            p.ambient_inked(Rect::new(0.0, 0.0, 1920.0, 400.0), wash_at(step), crate::GroundInk::ramp(ink, [0.0, foot]), false);
+            p.ambient_inked(Rect::new(0.0, 400.0, 1920.0, 680.0), wash_at(step), crate::GroundInk::ramp(ink, [foot, 0.6]), false);
         }
     };
     let sources = Rc::new(RefCell::new(Sources::default()));
@@ -1121,7 +1119,7 @@ fn an_art_ground_under_the_chrome_is_never_deferred() {
                 Rect::new(0.0, 0.0, 1920.0, 800.0),
                 plx_gfx::gfx::UV_FULL,
                 [1.0; 4],
-                ([0.0; 4], [0.0; 2]),
+                crate::GroundInk::NONE,
             )
         }
     };

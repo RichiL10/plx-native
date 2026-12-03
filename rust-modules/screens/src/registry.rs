@@ -33,7 +33,7 @@ use std::sync::Arc;
 use crate::settings::{Family, RouteSurface};
 use plx_data::stores::{StoreCmd, StoreId, StoreWork};
 use plx_machine::machine::{
-    Canon, Chrome, Cx, Effects, EntryId, Host, InstanceId, LogicalState, ScreenId,
+    Canon, Chrome, Cx, Effects, EntryId, Host, InstanceId, LogicalState, MachineId, ScreenId,
 };
 use plx_ui::screen::{Mounter, ReturnState, Screen};
 
@@ -50,6 +50,8 @@ pub enum AppFx {
     SessionEffect(plx_session::auth::owner::SessionFx),
     /// Account and install preference IO, admitted by the application before work starts.
     Preferences(PreferenceCmd),
+    /// Local firmware logging; the runner answers this surface through an addressed event.
+    PlaybackTrace(plx_platform::playback_trace::Command),
     /// A store command, executed as a `Deliver` to the store machine in the same drain.
     Store(StoreId, StoreCmd),
     /// Poll only the store work this visible route owns, after its read-only step returns.
@@ -75,6 +77,39 @@ pub enum AppFx {
     Player(PlayerReq),
     /// The item context menu's committed row (phase 10) — see [`ItemMenuReq`].
     ItemMenu(ItemMenuReq),
+    /// The player-HUD page's commands on the package store, executed by the Bridge (PR10).
+    Huds(HudCmd),
+}
+
+/// The package-store view delivered through the HUD command channels.
+pub use crate::hud_settings::HudList;
+
+/// What the Player HUD settings page asks of the package store (`plx_data::hudpacks::HudStore`). The
+/// answers come back as the page's own data, the list the Bridge sends down the channel `Open` carries.
+#[derive(Clone)]
+pub enum HudCmd {
+    /// The page opened: read every candidate directory again, and publish the list (now and whenever it
+    /// changes) down this channel until the page drops its end.
+    Open(std::sync::mpsc::Sender<HudList>),
+    /// A child gallery view subscribes without cancelling an installation or rescanning files.
+    Watch(std::sync::mpsc::Sender<HudList>),
+    /// Pick a package id (or `builtin:classic`) for the seated profile.
+    Select(String),
+    /// Download the exact package from the checked registry index, pending confirmation.
+    FetchRegistry(plx_data::hudpacks::Sha),
+    /// The initiating detail view went away before confirming its offer.
+    CancelRegistry(plx_data::hudpacks::Sha),
+    /// Delete an installed package.
+    Remove(String),
+    /// Install the drop file listed under this hash; the viewer has confirmed it.
+    InstallDrop(plx_data::hudpacks::Sha),
+    /// Fetch the package at this address, parsed by `plx_data::hudpacks::address::parse`. Nothing is installed:
+    /// what comes back is validated and published as the list's `offer` for the viewer to confirm.
+    Fetch(plx_data::hudpacks::address::Address),
+    /// Install the offered package listed under this hash; the viewer has confirmed it.
+    InstallOffer(plx_data::hudpacks::Sha),
+    /// The viewer declined the offered package under this hash: nothing is written.
+    DeclineOffer(plx_data::hudpacks::Sha),
 }
 
 /// A private live receipt. Requests contain account credentials and are intentionally unsupported
@@ -85,6 +120,10 @@ pub struct AccountPreferenceReply {
 }
 
 pub enum PreferenceCmd {
+    /// Demand viewer features; the app coalesces this profile-scoped read.
+    EnsureMarkerAccess,
+    ChooseMarker { kind: plx_data::metadata::MarkerKind, mode: plx_plex::plex::session::MarkerSkipMode,
+        scope: u64, reply: std::sync::mpsc::Sender<bool> },
     /// Capture the live profile only after admission.
     Load { reply: std::sync::mpsc::Sender<AccountPreferenceReply> },
     Save {
@@ -157,6 +196,14 @@ pub struct ItemMenuReq {
     pub from_home: bool,
 }
 
+/// A change to the cursor hold started when Back dismisses the player transport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackCursorChange {
+    Hide,
+    Wake,
+    Release,
+}
+
 /// **What a player overlay asks for**, once its own `step` has decided.
 ///
 /// A panel on the player's page-owned `ModalStack` owns its own state and its own input, but not
@@ -166,6 +213,13 @@ pub struct ItemMenuReq {
 /// So the panel decides and the loop performs, exactly as `LibraryReq` does for the Library.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PlayerReq {
+    BackCursor {
+        owner: MachineId,
+        playback: u32,
+        change: BackCursorChange,
+    },
+    AutoSkip { id: plx_appkit::skip_policy::OfferId, reply: plx_machine::machine::MachineId },
+    CancelAutoSkip(plx_appkit::skip_policy::OfferId),
     /// Accepted only after the owned player confirmation. Never emitted by boot or Play.
     RepairSandbox,
     /// The failure read-out's *Try again*: resolve the failed item again, unchanged, at the
@@ -196,30 +250,24 @@ pub enum PlayerReq {
     CommitSeek(i64),
     /// Apply the `…` popover's chosen row.
     More(plx_appkit::more_menu::Action),
-    /// Apply the Info card's focused action.
-    Info(plx_appkit::info_panel::InfoAction),
-    /// The panel took a DOWN past its own bottom: drop the HUD's ring onto the tabs row.
-    FocusTabs,
     /// Keep the transport alive while a panel is being read (`HUD_MENU_MS`), or hand it the
     /// ordinary linger as a panel closes (`HUD_LINGER_MS`).
     ExtendHud(u32),
-    /// The Info card's OK landed on a control FACE, which has a press dip of its own: arm the
-    /// tvOS press and commit on the spring-back rather than acting now.
-    ArmInfoPress,
     /// The track menu picked a row. `route::commit_audio_selection`/`commit_subtitle_selection`
     /// take the playback session's `&mut`, which a screen never has (§2.2) — so the panel decides
     /// and the loop performs, exactly as every other request in this enum.
     CommitTrack(plx_appkit::track_menu::TrackCommit),
-    /// **Present one of the player's overlays directly** (restructure phase 12) — the tabs row's OK
-    /// (`OverlayKind::Info`/`::Chapters`, the old `key_ok`'s `focus == 2` arm) and the failure
-    /// read-out's own recovery escape (`OverlayKind::More` on its Quality page, the old
-    /// `key_player_failed`'s `ChooseQuality` arm). Both used to reach
+    /// **Present one of the player's overlays directly** (restructure phase 12) — the failure read-out's own
+    /// recovery escape (`OverlayKind::More` on its Quality page, the old `key_player_failed`'s `ChooseQuality`
+    /// arm) and the Tracks->Timing hand-off. (The tabs row's OK used to be here with the Info and Chapters
+    /// overlays; it asks `PlayerReq::Command(HudCommand::ToggleSection(..))` now, and those two are sections of
+    /// the page.) The first used to reach
     /// `super::bridge::open_player_overlay` straight from the loop's key ladder; `PlayerScreen`
     /// may not name that function itself (§2.2), so it asks instead.
     OpenOverlay(crate::player::overlay::OverlayKind),
     /// **A pointer click landed on the transport's own control row** — whichever disc, the Skip
-    /// pill or the Up Next tile currently occupies it. Arms the same tvOS press dip
-    /// [`ArmInfoPress`](PlayerReq::ArmInfoPress) does; the loop's commit-frame dispatch
+    /// pill or the Up Next tile currently occupies it. Arms a tvOS press dip;
+    /// the loop's commit-frame dispatch
     /// (`app/run.rs`'s `Route::Player => activate_player_row(...)`) performs whatever the row
     /// decides once the spring-back has played, through the same performer OK reaches by
     /// [`Command`](PlayerReq::Command) and [`StandIn`](PlayerReq::StandIn). OK on the row does not
@@ -234,6 +282,12 @@ pub enum PlayerReq {
     /// same dip. A stand-in's meaning depends on the segment it offers, which the app resolves on
     /// the committing frame (`app::playback::activate_ctrl_row`), so it carries no command.
     StandIn,
+    /// **BACK over a Skip / Up Next offer** — retire this exact segment in the metadata store's
+    /// skipped set (`MetadataCmd::MarkSkipped`). The store's skipped set is the only dismissal
+    /// state and the row is re-resolved from it every frame, which is what turns the offer into
+    /// the discs; the same set also retires a synthesized tail, which is what keeps a silent
+    /// credits marker from coming back.
+    DismissOffer(plx_data::metadata::Marker),
     /// **Leave the player** — the one ritual the STOP key, a BACK with nothing else open, and the
     /// failure read-out's own BACK escape all perform (`exit_player`; restructure phase 12,
     /// replacing `app/run.rs`'s direct calls to it from the player's own key arms).
@@ -322,7 +376,9 @@ pub enum LibraryReq {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LibraryMenuKind {
     Sort, Filter, Genre, Sources, Type,
-    /// The header's one Sort & Filter popover: Show / Sort / Filter sections. `Sort`, `Filter` and
+    /// The header's one Sort & Filter popover: Show / Sort / Filter sections, then (with two or more
+    /// libraries of the kind on offer) the Sources list's per-server sections and a headerless
+    /// Favorite libraries block. `Sort`, `Filter` and
     /// `Type` remain as the single-purpose menus the scripted pipeline names.
     SortFilter,
 }
@@ -774,7 +830,7 @@ const KEY_SLACK: usize = 256;
 pub(crate) fn key_cap(live: usize) -> usize { 2 * live + KEY_SLACK }
 
 /// How many keys may leave the page before a table that drops its keys sweeps them: Home's
-/// placeholder slots, and the Recommended page's item and slot keys (`RecommendedScreen::rebuild`,
+/// placeholder slots, and the Recommended page's card and control keys (`RecommendedScreen::rebuild`,
 /// off `KeyRegistry::count`). Closing the gap a key at a time moves every key behind it in the
 /// table and in the indexes that name positions, so a page that changes a few keys per publication
 /// paid for the whole table on each one; the sweep is batched instead. What waits on Home is a key
@@ -1238,6 +1294,10 @@ pub enum PlayIntent {
         context: String,
         /// The version picked on the Play Version panel, `None` for the default (`Media[0]`).
         version: Option<plx_plex::plex::MediaId>,
+        /// The show the item's episode belongs to, `""` for anything that is not an episode (a
+        /// trailer, a movie, an extra). The queue builder keys the PlayQueue off the show so the
+        /// episodes before this one are in it, which is what the HUD's Previous needs.
+        show_rk: String,
     },
     /// The alternative source the page had selected (`route::request_play_movie`). Owned rather
     /// than a `&'static` catalog borrow: it is held inside `PageAction`/`AppFx` across a frame
@@ -1295,6 +1355,8 @@ pub trait HomeLike: AppLike<Memory = PageMemory> + Sized {
 /// on this path by construction.
 pub trait PlayerLike: AppLike<Memory = PageMemory> + Sized {
     fn session<'a>(cx: &Cx<'a, Self>) -> &'a plx_media::route::PlaybackSession;
+    /// Viewer pause intent sampled by the host at this frame's Tick boundary.
+    fn transport_paused(cx: &Cx<'_, Self>) -> bool;
 }
 
 pub trait SearchLike: AppLike<Memory = PageMemory> + Sized {
@@ -1303,6 +1365,7 @@ pub trait SearchLike: AppLike<Memory = PageMemory> + Sized {
 
 /// A host that publishes all three retained Library views captured at the frame split.
 pub trait LibraryLike: AppLike<Memory = PageMemory> + Sized {
+    fn marker_prefs(_cx: &Cx<'_, Self>) -> plx_appkit::skip_policy::MarkerPrefsView { Default::default() }
     fn listing<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::ListingView<'a>;
     fn directory<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::DirectoryView<'a>;
     fn section_hubs<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::HubsView<'a>;
@@ -1345,10 +1408,12 @@ pub struct Forbidden;
 /// Full Library hosts implement this automatically; the nested Settings host carries only this
 /// one publication so its Onboard child never falls back to the compatibility selector.
 pub trait DirectoryLike: AppLike + Sized {
+    fn marker_prefs(_cx: &Cx<'_, Self>) -> plx_appkit::skip_policy::MarkerPrefsView { Default::default() }
     fn directory<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::DirectoryView<'a>;
 }
 
 impl<H: LibraryLike> DirectoryLike for H {
+    fn marker_prefs(cx: &Cx<'_, Self>) -> plx_appkit::skip_policy::MarkerPrefsView { LibraryLike::marker_prefs(cx) }
     fn directory<'a>(cx: &Cx<'a, Self>) -> plx_data::stores::browse::DirectoryView<'a> {
         LibraryLike::directory(cx)
     }
@@ -1370,8 +1435,12 @@ pub enum DetailRefreshPhase {
 
 /// The application's messages (spec §3.1).
 pub enum AppMsg {
+    AutoSkipResolved { id: plx_appkit::skip_policy::OfferId, outcome: plx_appkit::skip_policy::OfferOutcome },
+    PlaybackTrace(plx_platform::playback_trace::Status),
     Session(plx_session::auth::owner::SessionEvent),
     Consent(ConsentCmd),
+    /// A command of the player-HUD package store, delivered to [`MachineId::Huds`].
+    Huds(HudCmd),
     RestartReply { correlation: u32, accepted: bool },
     SelectionReply { correlation: u32, accepted: bool, flow_epoch: u64 },
     BackReply { correlation: u32, resumed: bool },
@@ -1382,6 +1451,11 @@ pub enum AppMsg {
     Library(LibraryCmd),
     LibraryEdit { target: plx_data::stores::browse::SectionAddress, edit: plx_data::stores::browse::QueryEdit },
     LibrarySelect(plx_data::stores::browse::SectionAddress),
+    /// A Sources menu pick delivered after the close animation, still tied to its opening page.
+    LibraryMenuSelect {
+        origin: plx_data::stores::browse::SectionAddress,
+        target: plx_data::stores::browse::SectionAddress,
+    },
     DetailRestore {
         spot: plx_data::metadata::Spot,
         episode: Option<String>,
@@ -1394,12 +1468,21 @@ pub enum AppMsg {
     /// `Deferred` for a covered one; `None` is ignored.
     DetailReconcile { refresh: DetailRefreshPhase },
     /// The *Also available* surface committed a row: open that copy's own page. The SURFACE names
-    /// the destination and the PAGE navigates, which is `LibraryMenu`'s shape (`LibrarySelect`) and
+    /// the destination and the PAGE navigates, which is `LibraryMenu`'s shape (`LibraryMenuSelect`) and
     /// what keeps "what a press means on the Detail page" in one place instead of two.
     AltSourceOpen(ContentArg),
     /// The *Play Version* surface committed a row: play that version of the page's item, as its
     /// Play pill would (resuming). The surface names the version and the page plays it.
     PlayVersion(plx_plex::plex::MediaId),
+    /// **A `toggle_section` command was performed** (`app::playback::perform_hud_command`, from a tab's
+    /// OK or click or from a package's disc): the player page opens that section if it is closed and closes it
+    /// if it is open, under the package's policy. The page owns the sections ([`crate::player::input::Sections`]),
+    /// so the app asks for the change as an addressed event and never writes them.
+    HudSection(plx_appkit::player_hud::command::Section),
+    /// **Close every open section** (an app switch, a decoder park): the page puts them all away, each the way a
+    /// press on its opener does. Idempotent, which a toggle is not: two of these in one frame (the app's WILL and
+    /// DID both park) leave the page closed, where two toggles would close it and reopen it.
+    HudSectionsClose,
 }
 
 /// What the consent machine is told (§2.3): a person's answer to both questions at once.
@@ -1440,11 +1523,13 @@ pub enum LoopReq {
     AccountChangeProfile,
     AccountSignIn,
     AccountSignOut,
-    /// PRESENTS the Settings surface over the same page, so the host route does not move.
+    /// PRESENTS the Settings surface, rooted at the page, over the same page, so the host route
+    /// does not move: `Root` for the account menu's Settings row, `LibraryFavourites` for the
+    /// Library options menu's Favorite libraries row.
     /// Reachable signed OUT as well: a person who cannot sign in has still received a copy of this
     /// software, and LG requires the privacy notice to be readable in the app rather than only on
     /// the store listing.
-    AccountSettings,
+    OpenSettings(SettingsPage),
     /// Lab builds only, and it changes no route: the tester stays where they were and the toast
     /// says what happened.
     AccountSendDiagnostics,
@@ -1494,6 +1579,22 @@ pub mod word {
     pub const PLAYBACK: &str = "playback";
     pub const AUDIO: &str = "audio";
     pub const PICKER: &str = "picker";
+    /// The Player HUD page (`screens::hud_settings`), a page of the Settings family's inner stack.
+    pub const PLAYER_HUD: &str = "player-hud";
+    /// The Language page, the Diagnostics page and the Under posters pages (`screens::settings`,
+    /// `settings_diagnostics`, `settings_under_posters`): pages of the Settings family's inner stack, each its own
+    /// `overlay=` word. The two details pickers answer one word PER KIND (`DetailsPage::name`) so a scene
+    /// that boots the Show picker cannot be satisfied by the Movie one. Several are hyphenated, which is why
+    /// `tests/run.py` captures an overlay word as `[\w-]+`.
+    pub const LANGUAGE: &str = "language";
+    pub const DIAGNOSTICS: &str = "diagnostics";
+    pub const UNDER_POSTERS: &str = "under-posters";
+    pub const UNDER_POSTERS_MOVIE: &str = "under-posters-movie";
+    pub const UNDER_POSTERS_SHOW: &str = "under-posters-show";
+    pub const HUD_GALLERY: &str = "hud-gallery";
+    pub const HUD_DETAIL: &str = "hud-detail";
+    pub const HUD_ABOUT: &str = "hud-about";
+    pub const HUD_PREVIEW: &str = "hud-preview";
     pub const CONSENT: &str = "consent";
     pub const ONBOARD: &str = "onboard";
     /// The QR sign-in (`screens::login::LoginScreen`). Same spelling as `app::words::route_word`'s
@@ -1886,7 +1987,8 @@ pub enum AppArg {
     /// are two entries (`person → detail → person` is three), which is the whole reason the
     /// identity rides on the argument instead of being a variant of a page alphabet.
     Content(ContentArg),
-    /// The Settings family, rooted at this page (`SettingsPage::Root` for every real opening).
+    /// The Settings family, rooted at this page (`SettingsPage::Root` for every opening but the
+    /// Library's Favorite libraries row, `LoopReq::OpenSettings(SettingsPage::LibraryFavourites)`).
     Settings(SettingsPage),
     /// The first-run consent question, rooted at this stage byte (0 for every real opening;
     /// `screens::consent`'s `STAGE_PRODUCT` for `/tmp/plxnative-consent=product`).
@@ -1902,7 +2004,7 @@ impl AppArg {
     }
 }
 
-pub const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,LibraryCollections{section:u32},LibraryRecommended{section:u32},Search,Watchlist,Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Filmography{sid:u32,key:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str},Catalog{hex:str}},Settings:SettingsPage{Root,Playback,AudioSubtitles,Favourites,Privacy,Legal,About,Document(u8),Preview(u8),ConsentStage(u8),Language,Contribute},FirstRunConsent(u8),LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
+pub const ARG_SHAPE: &str = "AppArg{Login,Profiles,Onboard,Home,Library,LibraryCollections{section:u32},LibraryRecommended{section:u32},Search,Watchlist,Player,Content:{Detail{sid:u32,rk:str},Person{sid:u32,key:str,guid:str,name:str,thumb:str},Filmography{sid:u32,key:str},Collection{sid:u32,rk:str,sec:i64,tag:i64,name:str},Catalog{hex:str}},Settings:SettingsPage{Root,Playback,AudioSubtitles,Favourites,LibraryFavourites,Privacy,Legal,About,Document(u8),Preview(u8),ConsentStage(u8),Language,Contribute},FirstRunConsent(u8),LibraryMenu{host:u32,target:{epoch:u32,sid:u32,section:u64},kind:u32,anchor:[u32;4]},\
      PlayerOverlay{Tracks(tab:i32),Info,Chapters,More(page:u8)},\
      AltSources{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
      VersionsPanel{host:u32,sid:u32,rk:str,anchor:[u32;4]},\
@@ -2112,9 +2214,14 @@ pub struct AppMounter {
     /// a seed like `player_hud_ms` and for the same reason: the canonical `PlayerOverlayArg` is the panel's
     /// KIND, so a rect of floats cannot ride on it. `None` mounts the menu at its own default.
     pub player_menu_anchor: Option<plx_ui::Rect>,
-    /// **The compiled HUD the NEXT player instance is constructed with** (`PlayerScreen::new`'s argument):
-    /// compiled by the app once per process (at boot, outside any frame; a controlled run or a dev package
-    /// compiles on its first player frame instead), and handed to the mount the way the seeds above are.
+    /// **The folded rows the NEXT More menu lists** ([`plx_appkit::more_menu::folded_rows`], computed by the app at the
+    /// press from the compiled package and the playing item's predicates): a seed beside the anchor, consumed by
+    /// the same mount and for the same reason. Empty for classic, for a menu opened without a player HUD under it
+    /// (the failure read-out's recovery) and for every other overlay.
+    pub player_more_folds: Vec<plx_appkit::more_menu::FoldedRow>,
+    /// **The compiled HUD the NEXT player instance is constructed with** (`PlayerScreen::new`'s argument): the last
+    /// compile `adopt_hud` took into use (the classic at boot, a dev package, or a chosen package the driver handed
+    /// over), and handed to the mount the way the seeds above are.
     /// Cloned, not consumed: every player instance draws from the app's current compile. The mount never compiles, reads no registry and holds no fallback of its own; a
     /// mounter nothing seeded (a controlled run, which compiles nothing outside a frame and never reaches the
     /// player) hands the page `Compiled::default()`, which has no state for any frame.
@@ -2153,12 +2260,9 @@ where
             AppArg::WatchlistMenu(arg) => Box::new(crate::watchlist::menu::WatchlistMenuScreen::new(entry, *arg)),
             AppArg::PlayerOverlay(arg) => {
                 let offer_search = H::subtitle_search(cx).is_some();
-                Box::new(match self.player_menu_anchor.take() {
-                    Some(anchor) => crate::player::overlay::PlayerOverlayScreen::new_anchored(
-                        H::session(cx), H::metadata(cx), entry, arg.kind, offer_search, anchor),
-                    None => crate::player::overlay::PlayerOverlayScreen::new_with(
-                        H::session(cx), H::metadata(cx), entry, arg.kind, offer_search),
-                })
+                Box::new(crate::player::overlay::PlayerOverlayScreen::new_folded(
+                    H::session(cx), H::metadata(cx), entry, arg.kind, offer_search,
+                    self.player_menu_anchor.take(), std::mem::take(&mut self.player_more_folds)))
             }
             AppArg::AltSources(arg) => Box::new(
                 crate::alt_sources::AltSourcesScreen::new(entry, arg.clone(), H::metadata(cx)),
@@ -2462,6 +2566,7 @@ pub const SCREEN_SHAPES: &[&str] = &[
     // Descriptive only, and already behind the shipped list (no fr, no it): never generate this
     // from the language registry, or every added language moves SCREEN_SHAPES_PIN and forces the
     // replay fixtures to be re-recorded.
+    "PlaybackDiagnosticsV1{Root:{trace:off|recording|saved|exported|saving|unavailable|failed},Effects:command->addressed-status}",
     "LocalizationSettingsV4{Root:{language:system|en|es|be},Language:{selected:system|en|es|be,focus:u32,busy:bool,failed:bool},Contribute:QrLink,LoginReportAlert:{send:bool,scroll_target_bits:u32},ConsentDisclosure:{scroll_target_bits:u32,scroll_owner:answer_band},ConsentDeleteDisclosure:{scroll_target_bits:u32},BandPart:MeasuredRowOrColumn}",
     crate::preferences::SHAPE,
     crate::preferences::PICKER_SHAPE,
@@ -2658,11 +2763,18 @@ pub const SCREEN_SHAPES: &[&str] = &[
 // root, 1 Quality, 2 Speed) where it carried `More(quality:bool)`, so the Speed page can be
 // addressed. One bump; the three replay fixtures were re-recorded against it; the previous pin was
 // 0x9425_f33f_3f53_6aa5.
-// Skip / Up Next offer dismissal: `PlayerScreen`'s `hud` gains `dismissed_offer` (the segment
-// BACK dismissed), after `last_offer` in the canon and the shape string. One bump; the census is
-// part of the replay state fingerprint even though the anchors never mount the player, so all
-// three recordings were re-recorded against it.
-const SCREEN_SHAPES_PIN: u64 = 0xe208_abdc_a1df_2158;
+// Opt-in playback diagnostics adds Root status and addressed command replies.
+// Replay anchors are re-recorded through tools/plxnative-rec rerecord.
+// Contextual Library favorites editor adds a distinct SettingsPage address.
+// Automatic marker skipping adds per-kind preferences, addressed grant scope and timer/offer state.
+// Incompatible replay anchors are re-recorded through tools/plxnative-rec rerecord.
+// The restored Up Next pair retains a scoped declined segment across timer/grant changes.
+// Previous screen pin: 0x1802_f17e_e583_f977; re-record incompatible replay anchors.
+// The player's Back motion gate keeps its last position and fixed anchor in the canon.
+// Previous pin: 0xf852_85cc_f116_356b. Re-record incompatible replay anchors.
+// The Library menu retains its parent scroll across a Genre drill-in and the selected library
+// through its closing morph. Previous pin: 0x7e36_4373_746a_c3dc.
+const SCREEN_SHAPES_PIN: u64 = 0x1427_1d82_bf6b_e04c;
 
 #[cfg(test)]
 mod arg_tests {

@@ -22,6 +22,7 @@
 #![allow(dead_code)]
 
 pub mod chapters_panel;
+pub mod chip_row; // the facts/badges chip run fitted tail-first into one line, shared by the Info card and the HUD's `facts` cell
 pub mod hero_layout; // shared hero row geometry and meta line (Detail and the catalog page)
 pub mod hud_format; // the HUD plugin package format 1.0: descriptor table, strict parser, SVG subset checker (docs/hud-plugins.md)
 pub mod held_key; // the key-hold half of hold-to-scrub, shared by the player HUD and the trailer transport
@@ -30,6 +31,7 @@ pub mod more_menu; // the player's `…` overflow popover (holds the Stats for n
 pub mod player_hud;
 pub mod scrub_preview; // the still above the knob while scrubbing, from the part's BIF index
 pub mod knob_spring; // the knob's spring to the playhead when a scrub is cancelled
+pub mod skip_policy;
 pub mod skip_pill; // the Skip Intro / Skip Credits pill — a `ControlSlot` occupant of the player HUD's control row
 pub mod source_list; // the Sources ROW MODEL, shared by the Library panel and that route
 pub mod timing_capsule; // the on-video Subtitle Timing capsule (plan `subtitle-menu-capsule` §4)

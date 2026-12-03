@@ -71,13 +71,27 @@ const PIPELINE_ONLY_AUDIO: &[&str] = &["opus"];
 
 /// Auto's channel ceiling for Opus, whatever a table row claims: stereo plays cleanly on every set
 /// measured, while 5.1 stalls on a C1 (webOS 6) once packets pass ~1500 bytes, with nothing in the
-/// log (#917, #918). Wider tracks stay with the server; Force Direct Play applies no ceiling, as for
-/// every codec. A 5.1 Opus film did play through on a C5 (webOS 10.3), so this can loosen per model.
+/// log (#917, #918). Wider tracks stay with the server; Force Direct Play applies no table ceiling and not
+/// this one, only the Load's own limit (a stated width of `1..=`[`OPUS_LOAD_CHANNELS`], [`audio_track_fits`]).
+/// A 5.1 Opus film did play through on a C5 (webOS 10.3), so this can loosen per model.
 const OPUS_AUTO_MAX_CHANNELS: u32 = 2;
 
-/// **The audio codecs every webOS TV decodes**, and so the ones no `gstcool.conf` can take away
-/// ([`apply_gst_decoders`], upstream #1096 / PR #1133); the assumed fallback states exactly them
-/// ([`Caps::assumed`]). The device table stays the authority on a set without one of them.
+/// The channel count of an Opus Load whose source width is not known: stereo, the layout every set
+/// plays cleanly ([`OPUS_AUTO_MAX_CHANNELS`]). Read by [`Caps::opus_lane_width`] only.
+const OPUS_UNKNOWN_SOURCE_CHANNELS: u32 = 2;
+
+/// The widest Opus layout a Load can describe: `contents.opusInfo` carries the channel count and the
+/// identification header, and the Feed backend's `opus_head` knows the libopus
+/// family-1 mappings for one to this many channels. A track outside `1..=OPUS_LOAD_CHANNELS` is not
+/// direct-playable ([`audio_track_fits`]), and the Load of a converted lane is declared inside it
+/// ([`Caps::opus_lane_width`]).
+pub const OPUS_LOAD_CHANNELS: u32 = 8;
+
+/// **The audio codecs every webOS TV decodes**, and so the ones no per-set evidence may take away:
+/// the assumed fallback states exactly them ([`Caps::assumed`]), the failed-open ladder never blames
+/// them (`player::recovery`'s `suspect_audio`), and no `gstcool.conf` can switch them off
+/// ([`apply_gst_decoders`]). Not [`DP_AUDIO_CODECS`], which is the pipeline's feed set. The device
+/// table stays the authority on a set without one of them: `parse` announces what its rows list.
 pub const BASELINE_AUDIO: &[&str] = &["aac", "ac3", "eac3"];
 
 /// Audio the app DECODES ITSELF and feeds as PCM, so no row of the device table is needed: the
@@ -159,6 +173,20 @@ pub enum AppLossy {
     Measured,
     /// Every lossy row: the `appdecodelossy` debug trigger, which is how an unmeasured row is measured.
     All,
+}
+
+/// Which first picture a set's Dolby Vision splitter (`libgstdvsplitter.so`, built only when a Load
+/// carries a `DolbyHdrInfo` node) takes after its init or a flush. Read by the player at a landing
+/// (`route::dv_first_picture`, through the attempt's caps), never by the planner or a PMS profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DvFirstPicture {
+    /// Any HEVC random access point, a CRA or a BLA included: the default, what [`Caps::assumed`] and a
+    /// table read promise. A row only takes this away ([`Limit::DvFirstPictureIdr`]).
+    #[default]
+    AnyIrap,
+    /// Only an IDR (NAL type 19 or 20): every other picture is skipped until one arrives, so a
+    /// landing on a CRA after a seek or on a fresh pipeline never produces a picture.
+    IdrOnly,
 }
 
 /// Whether `policy` admits `row`: the ONE answer to "may the app decode this lossy row".
@@ -260,13 +288,17 @@ pub fn is_pcm_codec(codec: &str) -> bool {
 /// route that decides without PMS's `/decision`, mirrored by the transcode profile's
 /// `audio.samplingRate` limitation. A PCM codec ([`PCM_AUDIO_CODECS`]) needs one or two channels at
 /// a rate the app can make a `pcmInfo` rate of ([`pcm_load_rate`]: a table rate, or any faster one,
-/// resampled); an unstated count or rate does not pass. Any
+/// resampled); an unstated count or rate does not pass. Opus needs a stated count the Load can
+/// describe, `1..=`[`OPUS_LOAD_CHANNELS`] (the `opusInfo` header: a track of unknown or wider layout is
+/// the server's, not a Load that dies on its own refusal). Any
 /// other codec passes at an unstated rate (`<= 0`, the planner's `0`) or at most
 /// [`AUDIO_RATE_CEILING`], DTS and TrueHD excepted ([`audio_rate_bounded`]). These are limits of the Load,
 /// not of a hardware decoder, so Force Direct Play applies them as well.
 pub fn audio_track_fits(codec: &str, channels: i64, sample_rate: i64) -> bool {
     if is_pcm_codec(codec) {
         (1..=i64::from(PCM_MAX_CHANNELS)).contains(&channels) && pcm_load_rate(sample_rate).is_some()
+    } else if audio_codec_id(codec) == "opus" && !(1..=i64::from(OPUS_LOAD_CHANNELS)).contains(&channels) {
+        false
     } else {
         sample_rate <= i64::from(AUDIO_RATE_CEILING) || !audio_rate_bounded(codec)
     }
@@ -312,27 +344,46 @@ fn encode_lane_for(knob: Option<&str>) -> bool {
     knob != Some("off")
 }
 
+/// FORK (RichiL10), package 14: **the AC3 encode lane is not in this build.** Its demux half
+/// (`ff_enc.rs`) was written against 0.9's `plx_media::ff`, which 0.10 split into
+/// `plx_play_feed` and `plx_media_codecs`; the household TV's sound output is analog, where an AC3
+/// encode gains nothing over the PCM upstream's own app decode now feeds (FLAC, ALAC, LPCM,
+/// TrueHD). So the lane is always off here (build 3's behaviour: those tracks go to upstream's
+/// paths or the server), whatever the `encode` knob says, and no route ever plans it.
 pub fn encode_lane_on() -> bool {
-    encode_lane_for(plx_base::forkknobs::get("encode").as_deref())
+    let _ = encode_lane_for(plx_base::forkknobs::get("encode").as_deref());
+    false
 }
 
 const CAPS_TABLE: &str = "/etc/umediaserver/device_codec_capability_config.json";
 
-/// One native-audio combination that is **measured broken** on a firmware family, and so is not
-/// announced for it although the family's own codec table lists it. An excluded track is
-/// converted exactly as one the set never listed: by the server.
+/// What a firmware row takes away from a set's table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Limit {
+    /// `max_channels` native channels of `codec`; `0` means the codec is not announced at all.
+    Audio { codec: &'static str, max_channels: u32 },
+    /// The set's Dolby Vision splitter takes only an HEVC IDR as the first picture after its init or a
+    /// flush ([`DvFirstPicture::IdrOnly`]). Not an audio row, so the `nativeaudiowide` debug flag does
+    /// not skip it.
+    DvFirstPictureIdr,
+}
+
+/// One combination that is **measured broken** on a firmware family, and so is not announced for it
+/// although the family's own codec table lists it: a native-audio combination ([`Limit::Audio`]), which
+/// is converted exactly as a track the set never listed, by the server; or a Dolby Vision splitter that
+/// takes only an IDR first ([`Limit::DvFirstPictureIdr`]), which the player answers by withdrawing the
+/// declaration at a landing the splitter would skip.
 ///
 /// The key is the firmware codename (`tv::device::Info::codename`, nyx's `webos_release_codename`),
 /// the one identity the app reads reliably on every set: it groups the sets that run the same
 /// build of the media stack, which is what decides the decoder's behaviour, where the retail model
 /// name (`product_id`, absent on some firmware) and the SoC class would split one stack or merge two.
-/// A row says `max_channels` native channels of `codec`, `0` meaning the codec is not announced at
-/// all. A set no row names announces what its table lists; a row only takes away, so an unmeasured
+/// An audio row says `max_channels` native channels of `codec`, `0` meaning the codec is not announced
+/// at all. A set no row names announces what its table lists; a row only takes away, so an unmeasured
 /// family is never promised less than the firmware says.
 pub struct Exclusion {
     pub codename: &'static str,
-    pub codec: &'static str,
-    pub max_channels: u32,
+    pub limit: Limit,
     pub evidence: &'static str,
 }
 
@@ -340,8 +391,7 @@ pub const EXCLUSIONS: &[Exclusion] = &[
     // LG C1 (OLED55C14LB), webOS 6.5.3, measured 2026-10-21 and 2026-10-23.
     Exclusion {
         codename: "kisscurl-koli",
-        codec: "opus",
-        max_channels: 2,
+        limit: Limit::Audio { codec: "opus", max_channels: 2 },
         evidence: "6-channel Opus stalls the pipeline (Load returns, nothing is accepted, no picture) once \
                    packets pass 1500 bytes: CBR files with 1500 B packets play, 1536 B CBR and VBR noise \
                    (2264-3411 B) stall after ~190 AUs; stereo Opus (<=635 B) is clean. Emby topic 132334 \
@@ -349,11 +399,33 @@ pub const EXCLUSIONS: &[Exclusion] = &[
     },
     Exclusion {
         codename: "kisscurl-koli",
-        codec: "vorbis",
-        max_channels: 0,
+        limit: Limit::Audio { codec: "vorbis", max_channels: 0 },
         evidence: "the pipeline refuses the first buffers with type=18 num=200 'Audio Codec Not \
                    Supported' (stereo 44.1/48 kHz and 5.1, with the three header packets fed in-band); \
                    libpf's payload has no key for Vorbis headers.",
+    },
+    // LG C1, webOS 6.5.3-47, #1166: read from the firmware image; the hang was not observed on a C1.
+    Exclusion {
+        codename: "kisscurl-koli",
+        limit: Limit::DvFirstPictureIdr,
+        evidence: "libgstdvsplitter.so of the 6.5.3-47 image (sha256 239b3e042cc94c87...) is the same scan as \
+                   5.5.0-19's: gst_dvsplitter_chain dispatches on the NAL type through a table at 0x5b1a that \
+                   sends only 19 and 20 to the branch that sets found_first_IDR (the latch at +0xe0), and \
+                   16/17/18/21 only bump a counter, so a CRA or BLA first picture is skipped. Read from that \
+                   image's disassembly, not observed on a set.",
+    },
+    // LG CX (OLED55CX6LA), webOS 5.5.0-19, firmware 04.50.90, #1166.
+    Exclusion {
+        codename: "jhericurl-jervisbay",
+        limit: Limit::DvFirstPictureIdr,
+        evidence: "libgstdvsplitter.so (sha256 0cda1717b31aa978...) lets only an HEVC IDR (NAL 19 or 20) be \
+                   the first picture after its init or a FLUSH_STOP: the scan's byte table at 0x5b12 sends \
+                   only those two types to the branch that sets found_first_IDR, and 16/17/18/21 only bump a \
+                   counter. A Profile 8.1 film whose only IDR is frame 0 and whose later random access points \
+                   are CRAs (NAL 21) therefore skipped every buffer after a seek and on a resume: the traces \
+                   show 84 and 16926 'non IDR. skip this buffer' lines and no picture. With Dolby Vision Off \
+                   (no DolbyHdrInfo node, so no splitter) the same landings play. 5.6.2-21 (jhericurl-jimna) \
+                   differs only in that table, which admits 16 to 21, so this row does not name it.",
     },
 ];
 
@@ -377,17 +449,25 @@ fn limit_codec(caps: &mut Caps, codec: &str, max: u32) -> Option<String> {
     Some(format!("{codec}<={limit}"))
 }
 
-/// Take the exclusions for `codename` off `caps`, returning what was applied as `codec<=N` or
-/// `codec=none`. `ignore` (the debug flag `/tmp/plxnative-nativeaudiowide`) applies none, so a
-/// combination the table keeps off the pipeline can be tried on a set.
+/// Take the exclusions for `codename` off `caps`, returning what was applied as `codec<=N`,
+/// `codec=none` or `dv-first-picture=idr`. `ignore` (the debug flag `/tmp/plxnative-nativeaudiowide`)
+/// skips the AUDIO rows, so a combination the table keeps off the pipeline can be tried on a set; a
+/// Dolby Vision row is not an audio row and stays applied.
 pub fn apply_exclusions(caps: &mut Caps, codename: &str, ignore: bool, table: &[Exclusion]) -> Vec<String> {
-    if ignore || codename.is_empty() {
+    if codename.is_empty() {
         return Vec::new();
     }
     table
         .iter()
         .filter(|e| e.codename.eq_ignore_ascii_case(codename))
-        .filter_map(|e| limit_codec(caps, e.codec, e.max_channels))
+        .filter_map(|e| match e.limit {
+            Limit::Audio { .. } if ignore => None,
+            Limit::Audio { codec, max_channels } => limit_codec(caps, codec, max_channels),
+            Limit::DvFirstPictureIdr => {
+                caps.dv_first_picture = DvFirstPicture::IdrOnly;
+                Some("dv-first-picture=idr".to_string())
+            }
+        })
         .collect()
 }
 
@@ -430,9 +510,11 @@ fn refusal_ceiling(channels: u32) -> u32 {
 const GST_CONF: &str = "/etc/gst/gstcool.conf";
 
 /// For each audio codec the pipeline can be fed, the gst decoder elements that can decode it: LG's
-/// hardware `<codec>_audiodec` FIRST (the one [`apply_gst_decoders`] needs listed off before it drops
-/// a codec), then the software decoders (`avdec_dca` is DTS's, which webosbrew's `dts_restore`
-/// re-ranks). Codec ids are [`audio_codec_id`]'s.
+/// hardware `<codec>_audiodec` FIRST (the one [`apply_gst_decoders`] needs listed off before it drops a
+/// codec), then the software decoders (`avdec_dca` is DTS's, which webosbrew's `dts_restore` re-ranks;
+/// every conf read lists them all at rank 0, which says nothing about the hardware). Codec ids are
+/// [`audio_codec_id`]'s. No conf read lists `opus_audiodec`, so the conf can never drop Opus
+/// (intended: Opus plays on a C1 whose conf names no Opus decoder).
 const DECODER_ELEMENTS: &[(&str, &[&str])] = &[
     ("aac", &["aac_audiodec", "avdec_aac", "faad"]),
     ("ac3", &["ac3_audiodec", "avdec_ac3"]),
@@ -514,6 +596,93 @@ pub enum Facet {
 /// Load maps 1088 back to 1080).
 pub const VIDEO_REFUSAL_FLOOR: (u32, u32) = (1920, 1088);
 
+/// The video codec one Load declares: what the payload's `codec.video` names, and what the
+/// `dg_load_v` diagnostic code says. Written once here so the three never disagree. It lives with
+/// the codec table because the table's rows are read by codec ([`LoadVideo::decoder_row`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LoadVideo {
+    H264,
+    H265,
+    Av1,
+    Vp9,
+}
+
+impl LoadVideo {
+    /// Decode the diagnostic code written alongside a successful Load.
+    pub fn from_diag_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::H264),
+            2 => Some(Self::H265),
+            3 => Some(Self::Av1),
+            4 => Some(Self::Vp9),
+            _ => None,
+        }
+    }
+
+    /// The route's stream vcodec -> what the Load declares, case-insensitively (PMS emits lowercase;
+    /// the route's own comparisons elsewhere are case-insensitive too). **An unknown codec is `None`,
+    /// not H.264**: the old catch-all declared an H.264 Load for whatever the route held, so a codec
+    /// the pipeline cannot feed arrived as an H.264 declaration over a bitstream it could not parse,
+    /// i.e. a black screen with nothing in the log naming the cause. The empty string is the one
+    /// deliberate H.264: the route holds it until a decision installs a codec, which is the pipeline
+    /// tier's and the local-sample feeds' baseline.
+    pub fn of_stream(vcodec: &str) -> Option<Self> {
+        match vcodec.to_ascii_lowercase().as_str() {
+            "" | "h264" => Some(Self::H264),
+            "hevc" | "h265" => Some(Self::H265),
+            "av1" => Some(Self::Av1),
+            "vp9" => Some(Self::Vp9),
+            _ => None,
+        }
+    }
+
+    /// The payload's `codec.video` string. libpf selects its AV1 caps for `"AV1"`; the pipeline
+    /// has no av1parse, so an AV1 Load carries its configuration in-band (see `ff.rs`). `"VP9"`
+    /// is the name in libpf's codec table beside `"VP8"`; its `video/x-vp9` appsrc caps carry no
+    /// `codec_data`, and a VP9 frame carries its own headers, so nothing is added to the packets.
+    pub fn payload_name(self) -> &'static str {
+        match self {
+            Self::H264 => "H264",
+            Self::H265 => "H265",
+            Self::Av1 => "AV1",
+            Self::Vp9 => "VP9",
+        }
+    }
+
+    /// `FEED_SHARED.dg_load_v`'s code (video 1 = H264, 2 = H265, 3 = AV1, 4 = VP9).
+    pub fn diag_code(self) -> u8 {
+        match self {
+            Self::H264 => 1,
+            Self::H265 => 2,
+            Self::Av1 => 3,
+            Self::Vp9 => 4,
+        }
+    }
+
+    /// The device's measured decoder row (`(w, h, fps)`, 0 = no bound) for this codec: what the
+    /// Load's sink envelope clamps to and the speed menu's frame-rate ceiling reads.
+    pub fn decoder_row(self, caps: &Caps) -> (u32, u32, u32) {
+        match self {
+            Self::H264 => caps.h264_row,
+            Self::H265 => caps.hevc_row,
+            Self::Av1 => caps.av1_row,
+            Self::Vp9 => caps.vp9_row,
+        }
+    }
+
+    /// True when the Load must be refused: an AV1 or VP9 stream on a set whose table lists no such
+    /// decoder. Only reachable when a server ignores the profile we sent, so the refusal is a
+    /// refusal to declare a codec the set may not have, never a fallback to H.264 for another
+    /// bitstream.
+    pub fn refused_by(self, caps: &Caps) -> bool {
+        match self {
+            Self::Av1 => !caps.av1,
+            Self::Vp9 => !caps.vp9,
+            Self::H264 | Self::H265 => false,
+        }
+    }
+}
+
 /// The decode-capability snapshot the playback stack derives from. Probed once, at boot
 /// ([`probe`]), and never written again: [`caps`] answers the same value for the life of the process.
 /// A play's start value is that snapshot less the install's stored refusals ([`start_caps`]); the
@@ -570,7 +739,8 @@ pub struct Caps {
     /// intersected with the table's audio rows, in `DP_AUDIO_CODECS`'s own URL form/order.
     /// Normal routing reads this, the channel ceilings and the rate ceiling ([`audio_track_fits`])
     /// through `plex::is_dp_audio_track_with`, as does its PMS profile. Forced mode starts from the
-    /// pipeline's feed set with no channel ceiling and admits DTS only with a DTS row in
+    /// pipeline's feed set with no table channel ceiling (the Load's own limits, [`audio_track_fits`], still
+    /// hold) and admits DTS only with a DTS row in
     /// `audio_channels` (`Caps::forced_feeds_audio`).
     pub audio: String,
     /// Nonzero, per-codec channel ceilings from the device table, duplicate rows MIN-merged.
@@ -594,13 +764,18 @@ pub struct Caps {
     /// decoder says: set by the recovery rung for the one codec a Load refused
     /// ([`Caps::with_app_lossy_for`]), or for every lossy row by the debug trigger. Empty at boot.
     pub app_lossy_in_force: std::collections::BTreeSet<String>,
+    /// Which first picture this set's Dolby Vision splitter takes ([`DvFirstPicture`]):
+    /// [`DvFirstPicture::AnyIrap`] in [`Caps::assumed`] and in a table read; [`DvFirstPicture::IdrOnly`]
+    /// where an [`EXCLUSIONS`] row says so ([`Limit::DvFirstPictureIdr`]) or the `dvfirstpicture` dev
+    /// trigger asks. Carried by the attempt's caps; it never reaches the PMS profile.
+    pub dv_first_picture: DvFirstPicture,
 }
 
 impl Caps {
     /// The 49SM9000PLA values — the only set ever measured before this module. These reproduce the
     /// profile the app has always sent (the transcoder test pins that), plus the
     /// `audio.samplingRate` limits of #951, so an unreadable table changes nothing else for any
-    /// device that was working yesterday.
+    /// device that was working yesterday. Its audio is [`BASELINE_AUDIO`] and nothing more.
     pub fn assumed() -> Caps {
         Caps {
             hevc: true,
@@ -618,7 +793,29 @@ impl Caps {
             video_ceiling: Default::default(),
             app_lossy: AppLossy::Off,
             app_lossy_in_force: Default::default(),
+            dv_first_picture: DvFirstPicture::AnyIrap,
         }
+    }
+
+    /// The most Opus channels the profile asks the server for: this value's Opus row, else Auto's
+    /// stereo ceiling ([`OPUS_AUTO_MAX_CHANNELS`], which [`parse`] applies to every row). The profile
+    /// states it as the `audio.channels` upper bound of the `opus` codec, built from the same value.
+    pub fn opus_lane_bound(&self) -> u32 {
+        self.audio_channels.get("opus").copied().filter(|b| *b > 0).unwrap_or(OPUS_AUTO_MAX_CHANNELS)
+    }
+
+    /// The channel count an Opus Load declares for a lane the SERVER converted to Opus, whose carried
+    /// source track is `source_channels` wide (`<= 0`: not known). The source's width, held to the bound
+    /// the profile asked the server for ([`Caps::opus_lane_bound`]; never widened beyond it), stereo
+    /// when the source is not known, and always inside `1..=`[`OPUS_LOAD_CHANNELS`] so the Load can
+    /// describe it. The server's output width is not measured: this is the width it was ASKED for.
+    pub fn opus_lane_width(&self, source_channels: i64) -> u32 {
+        let bound = self.opus_lane_bound();
+        let width = match u32::try_from(source_channels) {
+            Ok(n) if n > 0 => n.min(bound),
+            _ => OPUS_UNKNOWN_SOURCE_CHANNELS.min(bound),
+        };
+        width.clamp(1, OPUS_LOAD_CHANNELS)
     }
 
     /// Whether `codec` is a lossy [`APP_DECODED`] row this value's policy admits ([`lossy_row_enabled`]).
@@ -963,7 +1160,7 @@ fn ignores_learned(wide: bool, learn: bool) -> bool {
 }
 
 /// This set's audio capability answer and what derives it. [`probe`] builds it once: the table,
-/// minus the codecs gstcool.conf shows nothing can decode, minus [`EXCLUSIONS`]. **Write-once**: no
+/// minus the codecs gstcool.conf positively lists as switched off ([`apply_gst_decoders`]), minus [`EXCLUSIONS`]. **Write-once**: no
 /// lock, no later writer. What the install later learns is NOT folded into it. The install preference
 /// `native_audio_refused` (`plex::session`) owns the list of refusals, and a play start derives its
 /// own value from this snapshot and that list ([`start_caps`]).
@@ -1313,12 +1510,13 @@ fn parse(s: &str) -> Option<Caps> {
         video_ceiling: Default::default(),
         app_lossy: AppLossy::Measured,
         app_lossy_in_force: Default::default(),
+        dv_first_picture: DvFirstPicture::AnyIrap,
     })
 }
 
 /// The VP9 bit depth to claim on a set running webOS `major` (0 = unknown). 10 on webOS 1 to 4, the
 /// ACB video path, where the dev set (4.x) decoded a 10-bit Profile 2 stream with correct levels and a
-/// PQ-tagged one switched the panel to HDR through `player::vp9_hdr`. 8 on every other set: on webOS 5+
+/// PQ-tagged one switched the panel to HDR through `plx_play_feed::vp9_hdr`. 8 on every other set: on webOS 5+
 /// there is no ACB, so `vp9_hdr` sends nothing, and whether a PQ VP9 stream reaches HDR there is
 /// unknown, which means a 10-bit file might direct-play with washed-out colour where the server
 /// would have converted it correctly.
@@ -1538,7 +1736,8 @@ pub fn probe() {
     // [`EXCLUSIONS`]. That is the boot snapshot, and it is final. The refusals this install learned
     // come after, from the stored record alone, at each play's start ([`start_caps`]): named or
     // proved, a refusal reaches a play only once its queued write has landed. `nativeaudiowide` skips
-    // the exclusions and the learned layer (`nativeaudiolearn` beside it keeps the layer),
+    // the AUDIO exclusions (a row's `dv_first_picture` stays, it is not an audio fact) and the learned
+    // layer (`nativeaudiolearn` beside it keeps the layer),
     // `nativeaudioforget` the record.
     let stack = audio_stack_from(|path| std::path::Path::new(path).exists());
     let _ = AUDIO_STACK.set(stack);
@@ -1558,6 +1757,21 @@ pub fn probe() {
             boot.app_lossy_in_force
         ));
     }
+    // `dvfirstpicture` (a file holding `idr` or `any`) overrides the firmware row for this run: `idr`
+    // forces it on, to exercise the landing guard on the dev set; `any` forces it off, so the no-picture
+    // watchdog can be exercised on a set the row covers.
+    match plx_base::devtrig::read("dvfirstpicture").as_deref() {
+        Some("idr") => boot.dv_first_picture = DvFirstPicture::IdrOnly,
+        Some("any") => boot.dv_first_picture = DvFirstPicture::AnyIrap,
+        _ => {}
+    }
+    #[cfg(feature = "devtriggers")]
+    if plx_base::devtrig::read("dvfirstpicture").is_some() {
+        plx_base::eventlog::log(&format!(
+            "devcaps: dvfirstpicture trigger: the Dolby Vision splitter takes {:?} first",
+            boot.dv_first_picture
+        ));
+    }
     let lossy_rows = || APP_DECODED.iter().filter(|r| r.lossy);
     plx_base::eventlog::log(&format!(
         "devcaps: app lossy decode {:?}: enabled [{}] unmeasured [{}]",
@@ -1574,8 +1788,8 @@ pub fn probe() {
         if excluded.is_empty() { "none".to_string() } else { excluded.join(" ") },
         boot.audio,
         match (wide, learn) {
-            (true, true) => " (nativeaudiowide: exclusions ignored; nativeaudiolearn: refusals still learned)",
-            (true, false) => " (nativeaudiowide: exclusions and learned entries ignored)",
+            (true, true) => " (nativeaudiowide: audio exclusions ignored; nativeaudiolearn: refusals still learned)",
+            (true, false) => " (nativeaudiowide: audio exclusions and learned entries ignored)",
             _ => "",
         },
         if forget { " (nativeaudioforget: stored refusals ignored this run)" } else { "" },
@@ -1904,8 +2118,10 @@ mod tests {
     fn the_c1s_firmware_family_loses_the_combinations_measured_broken() {
         let mut c = native_set();
         let applied = apply_exclusions(&mut c, "kisscurl-koli", false, EXCLUSIONS);
-        // The Vorbis row has nothing to take away: the pipeline's list does not feed Vorbis at all.
-        assert_eq!(applied, ["opus<=2"]);
+        // The Vorbis row has nothing to take away: the pipeline's list does not feed Vorbis at all. The
+        // third row is the Dolby Vision splitter's (#1166), which takes no audio away.
+        assert_eq!(applied, ["opus<=2", "dv-first-picture=idr"]);
+        assert_eq!(c.dv_first_picture, DvFirstPicture::IdrOnly);
         assert_eq!(c.audio, "aac,ac3,eac3,dts,opus,flac,alac,pcm");
         assert!(c.audio_supports("opus", 2) && !c.audio_supports("opus", 6));
         // Force Direct Play applies no table ceiling, but it holds a measured one.
@@ -1915,7 +2131,8 @@ mod tests {
         assert!(c.audio_supports("eac3", 8) && c.audio_supports("dts", 6) && c.audio_supports("aac", 6));
         // The codename compares without regard to case.
         let mut d = native_set();
-        assert_eq!(apply_exclusions(&mut d, "Kisscurl-Koli", false, EXCLUSIONS).len(), 1);
+        assert_eq!(apply_exclusions(&mut d, "Kisscurl-Koli", false, EXCLUSIONS), applied);
+        assert_eq!(d, c);
     }
 
     /// `without` is the learned-refusal rule, applied to a copy and nothing else: no global is read
@@ -1945,11 +2162,97 @@ mod tests {
         assert_eq!(stereo.without(&facet("dts", 2)), stereo);
     }
 
-    #[test]
-    fn the_debug_flag_ignores_the_exclusions() {
+    /// `native_set()` on a firmware whose Dolby Vision splitter takes only an IDR first: the one
+    /// field a Dolby Vision row moves, and what remains of a family's exclusions once `nativeaudiowide`
+    /// has skipped its audio rows.
+    fn native_set_idr_only() -> Caps {
         let mut c = native_set();
-        assert!(apply_exclusions(&mut c, "kisscurl-koli", true, EXCLUSIONS).is_empty());
-        assert_eq!(c, native_set());
+        c.dv_first_picture = DvFirstPicture::IdrOnly;
+        c
+    }
+
+    #[test]
+    fn the_debug_flag_ignores_the_audio_exclusions() {
+        let mut c = native_set();
+        // The C1's two audio rows are skipped; its Dolby Vision row (#1166) is not an audio row and stays.
+        assert_eq!(apply_exclusions(&mut c, "kisscurl-koli", true, EXCLUSIONS), ["dv-first-picture=idr"]);
+        assert_eq!(c, native_set_idr_only(), "only the Dolby Vision field moved: the audio table is the set's own");
+        assert!(c.audio_supports("opus", 2) && c.forced_feeds_audio_track("opus", 6), "the Opus row was skipped");
+        // The sanity half: without the flag the same rows do take Opus away, so the skip is real.
+        let mut applied = native_set();
+        apply_exclusions(&mut applied, "kisscurl-koli", false, EXCLUSIONS);
+        assert!(!applied.forced_feeds_audio_track("opus", 6));
+        // A family with audio rows only (a test-local table) is untouched by the flag altogether.
+        let table = [Exclusion { codename: "x", limit: Limit::Audio { codec: "opus", max_channels: 2 }, evidence: "" }];
+        let mut d = native_set();
+        assert!(apply_exclusions(&mut d, "x", true, &table).is_empty());
+        assert_eq!(d, native_set());
+    }
+
+    // -- the Dolby Vision first-picture row (#1166) ---------------------------------------------------
+
+    #[test]
+    fn dv_first_picture_cx_family_takes_only_an_idr() {
+        let mut c = native_set();
+        assert_eq!(c.dv_first_picture, DvFirstPicture::AnyIrap, "a table read promises any IRAP");
+        let applied = apply_exclusions(&mut c, "jhericurl-jervisbay", false, EXCLUSIONS);
+        assert_eq!(c.dv_first_picture, DvFirstPicture::IdrOnly);
+        assert!(applied.iter().any(|a| a == "dv-first-picture=idr"), "{applied:?}");
+        // The codename compares without regard to case, like the audio rows.
+        let mut d = native_set();
+        apply_exclusions(&mut d, "Jhericurl-Jervisbay", false, EXCLUSIONS);
+        assert_eq!(d.dv_first_picture, DvFirstPicture::IdrOnly);
+        // The row takes away nothing else: the audio table is what the set listed.
+        let mut plain = native_set();
+        plain.dv_first_picture = DvFirstPicture::IdrOnly;
+        assert_eq!(c, plain);
+    }
+
+    /// The C1's row (webOS 6.5.3-47, `kisscurl-koli`) is read from the firmware image, not observed; it
+    /// shares the codename with the two audio rows, which still apply beside it.
+    #[test]
+    fn dv_first_picture_c1_family_takes_only_an_idr() {
+        let mut c = native_set();
+        let applied = apply_exclusions(&mut c, "kisscurl-koli", false, EXCLUSIONS);
+        assert_eq!(c.dv_first_picture, DvFirstPicture::IdrOnly);
+        assert!(applied.iter().any(|a| a == "dv-first-picture=idr"), "{applied:?}");
+        // The audio rows are still there: Opus bounded to stereo, and Vorbis (not announced) takes nothing.
+        assert!(applied.iter().any(|a| a == "opus<=2"), "{applied:?}");
+        assert!(c.audio_supports("opus", 2) && !c.audio_supports("opus", 6));
+        // The codename compares without regard to case.
+        let mut d = native_set();
+        apply_exclusions(&mut d, "Kisscurl-Koli", false, EXCLUSIONS);
+        assert_eq!(d.dv_first_picture, DvFirstPicture::IdrOnly);
+        // With `nativeaudiowide` the audio rows are skipped and the splitter row is not.
+        let mut wide = native_set();
+        assert_eq!(apply_exclusions(&mut wide, "kisscurl-koli", true, EXCLUSIONS), ["dv-first-picture=idr"]);
+        assert_eq!(wide.dv_first_picture, DvFirstPicture::IdrOnly);
+    }
+
+    #[test]
+    fn dv_first_picture_5_6_2_and_unknown_families_take_any_irap() {
+        // 5.6.2-21 (`jhericurl-jimna`) admits CRA; the rest are unmeasured and never promised less.
+        for codename in ["jhericurl-jimna", "goldilocks2-grampians", ""] {
+            let mut c = native_set();
+            let applied = apply_exclusions(&mut c, codename, false, EXCLUSIONS);
+            assert_eq!(c.dv_first_picture, DvFirstPicture::AnyIrap, "{codename:?}");
+            assert!(applied.iter().all(|a| !a.starts_with("dv-first-picture")), "{codename:?}: {applied:?}");
+        }
+        assert_eq!(Caps::assumed().dv_first_picture, DvFirstPicture::AnyIrap);
+    }
+
+    #[test]
+    fn dv_first_picture_survives_nativeaudiowide() {
+        // `nativeaudiowide` is the audio rows' debug flag; the Dolby Vision row is not an audio row.
+        let mut c = native_set();
+        let applied = apply_exclusions(&mut c, "jhericurl-jervisbay", true, EXCLUSIONS);
+        assert_eq!(c.dv_first_picture, DvFirstPicture::IdrOnly);
+        assert_eq!(applied, ["dv-first-picture=idr"]);
+        // ... while the audio rows stay skipped by it: the C1 has both kinds, and only its Dolby Vision
+        // row is applied (no `opus<=2`), the audio table being the set's own.
+        let mut k = native_set();
+        assert_eq!(apply_exclusions(&mut k, "kisscurl-koli", true, EXCLUSIONS), ["dv-first-picture=idr"]);
+        assert_eq!(k, native_set_idr_only());
     }
 
     #[test]
@@ -1957,8 +2260,8 @@ mod tests {
         // A table row of two channels is not raised to the exclusion's four; a codec the table
         // never listed is not added.
         let table = [
-            Exclusion { codename: "x", codec: "opus", max_channels: 4, evidence: "" },
-            Exclusion { codename: "x", codec: "truehd", max_channels: 2, evidence: "" },
+            Exclusion { codename: "x", limit: Limit::Audio { codec: "opus", max_channels: 4 }, evidence: "" },
+            Exclusion { codename: "x", limit: Limit::Audio { codec: "truehd", max_channels: 2 }, evidence: "" },
         ];
         let mut c = parse(&REAL.replace(
             "\"name\" : \"FLAC\"",
@@ -2001,7 +2304,7 @@ mod tests {
         // the codec the row left (stereo Opus).
         let mut c = native_set();
         assert_eq!(apply_gst_decoders(&mut c, &GST_C1.replace("dts_audiodec=290", "dts_audiodec=0")).0, ["dts"]);
-        assert_eq!(apply_exclusions(&mut c, "kisscurl-koli", false, EXCLUSIONS), ["opus<=2"]);
+        assert_eq!(apply_exclusions(&mut c, "kisscurl-koli", false, EXCLUSIONS), ["opus<=2", "dv-first-picture=idr"]);
         let c = c.minus(&[refusal("opus", 2)], "");
         assert_eq!(c.audio, "aac,ac3,eac3,flac,alac,pcm");
     }
@@ -2254,6 +2557,128 @@ mod tests {
         let (dropped, _) = apply_gst_decoders(&mut c, &conf);
         assert!(dropped.is_empty());
         assert_eq!(c, before);
+    }
+
+    /// SYNTHETIC closed-alphabet conf, not any particular set's file: one shape that produces the log
+    /// line `dropped=["aac","ac3","eac3","dts"]` under the rule before #1096. It has software decoders
+    /// at rank 0 and no hardware `*_audiodec` line at all.
+    const GST_SOFTWARE_ONLY: &str = "[rank]\ndecproxy=300\nalsasink=0\nomxlpcmdec=300\n\n[sw_decoder]\navdec_mp3=0\navdec_aac=0\navdec_ac3=0\navdec_dca=0\navdec_eac3=0\nfaad=0\nvorbisdec=0\n";
+
+    /// SYNTHETIC closed-alphabet conf, not any particular set's file: a second shape that produces the
+    /// same `dropped=["aac","ac3","eac3","dts"]` line under the rule before #1096. Its hardware
+    /// `aac_audiodec`, `ac3_audiodec` and `dts_audiodec` are LISTED at rank 0.
+    const GST_HARDWARE_OFF: &str = "[rank]\naac_audiodec=0\nac3_audiodec=0\ndts_audiodec=0\n\n[sw_decoder]\navdec_aac=0\navdec_ac3=0\navdec_eac3=0\navdec_dca=0\nfaad=0\n";
+
+    /// The `gstcool.conf` of a dts_restore-patched LG C2 (firmware 33.31.68, discussion #695), read
+    /// 2026-10-25 by another user; `[buffering]`, `[debug]` and the license sections are trimmed.
+    const GST_C2_PATCHED: &str = "[rank]\nmpegpsdemux=310\naudio_sink=0\ndecproxy=300\naudiodec=0\naudio_dec=0\nac4_dec=0\nomx_lxvideosink=256\nomx_lxdumpsink=0\nomx_lxvideodec=290\nalsasink=0\npulsesink=0\nmediainfo=64\nosssink=0\noss4sink=0\naac_audiodec=290\nac3_audiodec=290\nac4_audiodec=290\nadpcm_audiodec=290\namr_audiodec=290\ndts_audiodec=290\nflac_audiodec=290\nmpegh_audiodec=290\npcm_audiodec=290\nvorbis_audiodec=290\nwma_audiodec=290\navenc_ac3=0\navenc_eac3=0\n\n[sw_decoder]\navdec_truehd=310\navdec_mlp=310\navdec_mp3=0\navdec_aac=0\navdec_ac3=0\navdec_dca=0\navdec_alac=0\navdec_amrnb=0\navdec_amrwb=0\navdec_eac3=0\nwavpackdec=0\navdec_wmapro=0\navdec_wmav1=0\navdec_wmav2=0\navdec_wmavoice=0\nalawdec=0\nmulawdec=0\navdec_flac=0\nadpcmdec=0\nfaad=0\ndvdlpcmdec=0\nvorbisdec=0\n\n[sw_video_decoder]\navdec_h264=0\navdec_vp8=0\navdec_vp9=0\n\n[default_sink]\nvideo=omx_lxvideosink\naudio=audiosink\n";
+
+    /// The `gstcool.conf` of an LG G5 (firmware 11.2.0-3706, patched, discussion #695), read
+    /// 2026-10-24 by another user; the same trimming. It has no `avdec_dca` line at all.
+    const GST_G5_O24: &str = "[rank]\nmpegpsdemux=310\ndecproxy=300\nomx_lxvideosink=256\nomx_lxvideodec=290\nalsasink=0\nmediainfo=64\naac_audiodec=290\nac3_audiodec=290\nac4_audiodec=290\nadpcm_audiodec=290\namr_audiodec=290\ndts_audiodec=290\nflac_audiodec=290\nmpegh_audiodec=290\npcm_audiodec=290\nvorbis_audiodec=290\nwma_audiodec=290\navenc_ac3=0\navenc_eac3=0\n\n[sw_decoder]\navdec_truehd=310\navdec_mlp=310\navdec_mp3=0\navdec_aac=0\navdec_ac3=0\navdec_alac=0\navdec_amrnb=0\navdec_amrwb=0\navdec_eac3=0\nwavpackdec=0\navdec_wmapro=0\navdec_wmav1=0\navdec_wmav2=0\navdec_wmavoice=0\nalawdec=0\nmulawdec=0\navdec_flac=0\nadpcmdec=0\ndvdlpcmdec=0\nvorbisdec=0\n\n[sw_video_decoder]\navdec_h264=0\navdec_vp8=0\navdec_vp9=0\n\n[default_sink]\nvideo=omx_lxvideosink\naudio=audiosink\n";
+
+    #[test]
+    fn real_confs_of_other_models_drop_nothing_and_keep_opus_unlisted() {
+        for (name, conf) in [("patched C2", GST_C2_PATCHED), ("G5", GST_G5_O24)] {
+            let mut c = native_set();
+            let before = c.clone();
+            let (dropped, unlisted) = apply_gst_decoders(&mut c, conf);
+            assert!(dropped.is_empty(), "{name}: {dropped:?}");
+            assert_eq!(unlisted, ["opus"], "{name}");
+            assert_eq!(c, before, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_conf_with_only_software_audio_decoders_keeps_the_baseline() {
+        let mut c = native_set();
+        let (dropped, _) = apply_gst_decoders(&mut c, GST_SOFTWARE_ONLY);
+        assert_eq!(dropped, ["dts"]);
+        assert_eq!(c.audio, "aac,ac3,eac3,opus,flac,alac,pcm");
+        assert!(!c.forced_admits_dts());
+    }
+
+    /// Only the opus hardware element (`opus_audiodec`, which no conf read lists) can drop Opus; a
+    /// software `opusdec=0` alone cannot.
+    #[test]
+    fn a_ranked_off_software_opus_decoder_alone_does_not_drop_opus() {
+        let mut c = native_set();
+        let (dropped, unlisted) = apply_gst_decoders(&mut c, "[sw_decoder]\nopusdec=0\n");
+        assert!(dropped.is_empty() && c.audio_has("opus"), "{dropped:?}");
+        assert!(!unlisted.contains(&"opus"), "the software element is listed");
+        let mut c = native_set();
+        let (dropped, _) = apply_gst_decoders(&mut c, "[rank]\nopus_audiodec=0\n[sw_decoder]\nopusdec=0\n");
+        assert_eq!(dropped, ["opus"], "the hardware element listed off is evidence");
+    }
+
+    /// **No conf shape removes the baseline**, alone or followed by the static exclusion rows of the
+    /// families that have them.
+    #[test]
+    fn no_conf_shape_removes_the_baseline() {
+        let no_hw_dts = GST_C1.replace("dts_audiodec=290\n", "");
+        let beside_other_decoders = GST_SOFTWARE_ONLY.replace("[rank]\n", "[rank]\npcm_audiodec=290\nwma_audiodec=290\n");
+        let both_off_no_dts = "[rank]\naac_audiodec=0\nac3_audiodec=0\n[sw_decoder]\navdec_aac=0\navdec_ac3=0\navdec_eac3=0\nfaad=0\n";
+        let all_off = GST_C1.replace("=290", "=0");
+        for (name, conf) in [
+            ("C1", GST_C1), ("patched C2", GST_C2_PATCHED), ("G5", GST_G5_O24),
+            ("software only", GST_SOFTWARE_ONLY), ("hardware off", GST_HARDWARE_OFF),
+            ("no hardware dts", &no_hw_dts), ("beside other decoders", &beside_other_decoders),
+            ("aac and ac3 off", both_off_no_dts), ("every hardware element off", &all_off), ("empty", ""),
+        ] {
+            for codename in ["", "kisscurl-koli", "ombre-okapi"] {
+                let mut c = native_set();
+                apply_gst_decoders(&mut c, conf);
+                apply_exclusions(&mut c, codename, false, EXCLUSIONS);
+                for codec in BASELINE_AUDIO {
+                    assert!(c.audio_has(codec), "{name} on {codename:?}: {codec} was removed");
+                }
+            }
+        }
+    }
+
+    /// An Opus Load describes at most [`OPUS_LOAD_CHANNELS`] channels, and the planner asks the same
+    /// of a track, so no route Loads a width it cannot describe.
+    #[test]
+    fn audio_track_fits_holds_an_opus_load_to_the_layouts_it_can_describe() {
+        for codec in ["opus", "OPUS"] {
+            assert!(!audio_track_fits(codec, 0, 48_000), "{codec}: an unstated width cannot be described");
+            assert!(!audio_track_fits(codec, 9, 48_000), "{codec}: wider than the layouts");
+            assert!(!audio_track_fits(codec, -1, 48_000), "{codec}");
+            for channels in 1..=8 {
+                assert!(audio_track_fits(codec, channels, 48_000), "{codec} {channels}");
+            }
+        }
+        assert_eq!(OPUS_LOAD_CHANNELS, 8);
+        let c = native_set();
+        for forced in [false, true] {
+            assert!(!c.native_audio_track("opus", 0, 0, forced), "forced={forced}: width 0 passes no gate");
+            assert!(!c.native_audio_track("opus", 9, 0, forced), "forced={forced}");
+            assert!(c.native_audio_track("opus", 2, 0, forced), "forced={forced}");
+        }
+        assert!(c.native_audio_track("opus", 6, 0, true), "Force has no table ceiling, only the Load's");
+        assert!(!c.native_audio_track("opus", 6, 0, false), "Auto holds the stereo bound");
+    }
+
+    /// The width a server-converted Opus lane declares: the source's, held to the bound the profile
+    /// asked the server for, stereo when the source is unknown, and always a layout the Load describes.
+    #[test]
+    fn opus_lane_width_follows_the_asked_bound_and_never_widens() {
+        let with_bound = |bound: Option<u32>| {
+            let mut c = native_set();
+            match bound {
+                Some(b) => c.audio_channels.insert("opus".to_string(), b),
+                None => c.audio_channels.remove("opus"),
+            };
+            c
+        };
+        // (source, bound, width)
+        for (source, bound, width) in [
+            (6, Some(2), 2), (1, Some(2), 1), (2, Some(2), 2), (0, Some(2), 2), (-1, Some(2), 2),
+            (6, Some(6), 6), (10, Some(8), 8), (10, Some(12), 8), (6, None, 2), (1, None, 1), (0, None, 2),
+            (6, Some(0), 2), (0, Some(1), 1), (6, Some(1), 1),
+        ] {
+            assert_eq!(with_bound(bound).opus_lane_width(source), width, "source {source}, bound {bound:?}");
+        }
     }
 
     #[test]

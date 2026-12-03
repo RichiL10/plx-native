@@ -15,10 +15,6 @@
     "value": "Which libraries this television shows.",
     "description": "Settings, account, onboarding or privacy UI: settings.libraries.detail"
   },
-  "settings.privacy.section": {
-    "value": "Privacy",
-    "description": "Settings, account, onboarding or privacy UI: settings.privacy.section"
-  },
   "settings.privacy.title": {
     "value": "Privacy & data",
     "description": "Settings, account, onboarding or privacy UI: settings.privacy.title"
@@ -47,6 +43,14 @@
     "value": "Skip the profile list when the app starts.",
     "description": "Settings, account, onboarding or privacy UI: settings.auto_sign_in.detail"
   },
+  "settings.hud_end_time.title": {
+    "value": "Estimated end time",
+    "description": "Settings, account, onboarding or privacy UI: settings.hud_end_time.title"
+  },
+  "settings.hud_end_time.detail": {
+    "value": "Show the expected local finish time for movies and episodes.",
+    "description": "Settings, account, onboarding or privacy UI: settings.hud_end_time.detail"
+  },
   "settings.trailers.title": {
     "value": "Play trailers automatically",
     "description": "Settings, account, onboarding or privacy UI: settings.trailers.title"
@@ -70,10 +74,6 @@
   "settings.about.title": {
     "value": "About PlxNative",
     "description": "Settings, account, onboarding or privacy UI: settings.about.title"
-  },
-  "settings.about.section": {
-    "value": "About",
-    "description": "Settings, account, onboarding or privacy UI: settings.about.section"
   },
   "settings.about.detail": {
     "value": "Version, copyright and project information.",
@@ -362,6 +362,10 @@
     "value": "Delete all local data?",
     "description": "Settings, account, onboarding or privacy UI: settings.consent.delete_question"
   },
+  "settings.consent.discard_note": {
+    "value": "Back discards your changes.",
+    "description": "Privacy & data: the line beside Done while a draft is pending (proposed copy)."
+  },
   "settings.cancel": {
     "value": "Cancel",
     "description": "Settings, account, onboarding or privacy UI: settings.cancel"
@@ -443,7 +447,7 @@
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.plex"
   },
   "settings.legal.privacy.plex_body": {
-    "value": "PlxNative is an independent client for Plex. To sign you in, discover servers and provide Plex account features, the app communicates directly with Plex services. Plex processes information received by those services under Plex’s own Privacy Policy. PlxNative’s developer does not receive that information.",
+    "value": "PlxNative is an independent client for Plex. To sign you in, discover servers and provide Plex account features, the app communicates directly with Plex services. Plex processes information received by those services under Plex’s own Privacy Policy. PlxNative’s developer does not receive that information.\n\nContinue Watching artwork. For each title in a Continue Watching row, PlxNative asks Plex’s catalog (discover.provider.plex.tv) for the title’s own cover artwork. The request carries the title’s Plex catalog identifier (which your Plex Media Server lists with the title), the language of the app, the app’s client identifier and, only when the profile has one, its Plex account token, so it tells Plex which titles are in the Continue Watching row of the profile in use. Your Plex Media Server then fetches the picture itself from the image host that Plex’s answer names. The request is made when a title’s card is first shown and this television has no saved answer for it; again when the saved answer is more than a day old and the card is shown; again on a later start or after a profile switch when an earlier attempt saved nothing, and when the card is shown again after Plex’s catalog could not be reached (at most once every 45 seconds while it cannot be reached); and again after the saved artwork was removed to make room, by signing out, or by changing the app’s language. PlxNative’s developer does not receive these requests.",
     "description": "Settings, account, onboarding or privacy UI: settings.legal.privacy.plex_body"
   },
   "settings.legal.privacy.plex_link": {
@@ -695,6 +699,10 @@
     "value": "High",
     "description": "Subtitle position picker option: the caption sits near the top of the safe area."
   },
+  "settings.playback.subtitle_color": {
+    "value": "Subtitle color",
+    "description": "Settings, consent or sign-in UI: the color of the client-rendered subtitle caption's text (white, yellow or a gray)."
+  },
   "settings.playback.hdr_overlay": {
     "value": "HDR overlay brightness",
     "description": "Settings row title and picker title: how bright the player's controls and subtitles are drawn while the picture is HDR or Dolby Vision."
@@ -814,6 +822,10 @@
   "settings.playback.subtitle_position.copy": {
     "value": "How high subtitles sit on the picture. Picture and styled subtitles keep their own position. Also under Style in the player's Subtitles menu.",
     "description": "Explanation under the title of the Subtitle position picker. Picture subtitles (PGS, VobSub) and styled (ASS/SSA) subtitles carry their own geometry, so the setting does not reach them; the same control is the Position row under Style on the Subtitles tab of the player's track menu."
+  },
+  "settings.playback.subtitle_color.copy": {
+    "value": "The color of subtitle text. Styled subtitles keep their own colors, and white text in them follows the pick; picture subtitles never do. The grays dim every subtitle. Also under Color in the player's Subtitles menu.",
+    "description": "Explanation under the title of the Subtitle color picker. Styled (ASS/SSA) subtitles keep their own colors, but text they draw in plain white (the default ink) follows the chosen color; picture subtitles (PGS, VobSub) carry their own colors and a color choice such as yellow never reaches them; the gray choices dim every subtitle. The same control is the Color row on the Subtitles tab of the player's track menu."
   },
   "settings.playback.hdr_overlay.copy": {
     "value": "How bright the player's controls and subtitles are during HDR and Dolby Vision, when the TV draws them much brighter. Lower it if they dazzle. 100% leaves them as they are.",
@@ -1250,5 +1262,404 @@
   "settings.consent.placeholder.webos_codename_short": {
     "value": "webOS codename",
     "description": "Placeholder shown inside angle brackets in the data preview, standing for the TV software's release codename."
+  },
+  "settings.hud.title": {
+    "value": "Player HUD",
+    "description": "Settings > Playback row and page title: the look of the playback controls (the player HUD)."
+  },
+  "settings.hud.copy": {
+    "value": "Choose how the playback controls look.",
+    "description": "Settings > Playback > Player HUD: the line under the page title."
+  },
+  "settings.hud.builtin": {
+    "value": "Built-in",
+    "description": "Settings > Playback > Player HUD: the name of the HUD that ships with the app (its row says only this, no trust label under it)."
+  },
+  "settings.hud.unreviewed": {
+    "value": "Unreviewed",
+    "description": "Settings > Playback > Player HUD: the trust label of a package nobody has reviewed (a file copied to the TV)."
+  },
+  "settings.hud.until_restart": {
+    "value": "Installed until restart",
+    "description": "Settings > Playback > Player HUD: a package that only the temporary storage took, which a restart clears."
+  },
+  "settings.hud.unfit_language": {
+    "value": "Doesn't fit in {language}",
+    "description": "Settings > Playback > Player HUD: a package that does not fit in the current language (its text does not fit, or drawing it costs more than the HUD allows there), so the built-in HUD is drawn. {language} is the language's own name.",
+    "args": {
+      "language": "str"
+    }
+  },
+  "settings.hud.newer_format": {
+    "value": "Made for a newer PlxNative",
+    "description": "Settings > Playback > Player HUD: a package in a format this app version cannot read yet."
+  },
+  "settings.hud.older_format": {
+    "value": "Uses an older HUD format",
+    "description": "Settings > Playback > Player HUD: a package in a format this app version no longer reads."
+  },
+  "settings.hud.app_range": {
+    "value": "Not for this version",
+    "description": "Settings > Playback > Player HUD: a package that says it does not run on this app release."
+  },
+  "settings.hud.cant_install": {
+    "value": "Can't install this file",
+    "description": "Settings > Playback > Player HUD: a file in the HUD folder that cannot be installed (not a valid package, too large, or changed since it was listed)."
+  },
+  "settings.hud.already": {
+    "value": "Already installed",
+    "description": "Settings > Playback > Player HUD: a file in the HUD folder whose package is installed already, or an equal or newer version of it is."
+  },
+  "settings.hud.not_saved": {
+    "value": "Couldn't save it: the storage is read-only",
+    "description": "Settings > Playback > Player HUD: an install that no storage location on the TV accepted."
+  },
+  "settings.hud.folder": {
+    "value": "In the HUD folder",
+    "description": "Settings > Playback > Player HUD: the header over the files found in the HUD folder on the TV."
+  },
+  "settings.hud.install": {
+    "value": "Install",
+    "description": "Settings > Playback > Player HUD: the action word on a file in the HUD folder, and the confirming answer of the install question."
+  },
+  "settings.hud.install_question": {
+    "value": "Install this HUD?",
+    "description": "Settings > Playback > Player HUD: the question before an unreviewed file is installed."
+  },
+  "settings.hud.install_body": {
+    "value": "This file was copied to the TV and has not been reviewed. It changes how the playback controls look.",
+    "description": "Settings > Playback > Player HUD: the body of the install question."
+  },
+  "settings.hud.remove": {
+    "value": "Remove",
+    "description": "Settings > Playback > Player HUD: the action word on an installed package's removal row."
+  },
+  "settings.hud.address": {
+    "value": "Install from address",
+    "description": "Settings > Playback > Player HUD: Row that asks for an address to install a HUD package from. A row title."
+  },
+  "settings.hud.address_hint": {
+    "value": "Type gh:owner/repo or an https:// address",
+    "description": "Settings > Playback > Player HUD: The detail line of the install-from-address row: what to type. gh:owner/repo, gh:owner/repo@tag and https:// are typed as they are."
+  },
+  "settings.hud.address_form": {
+    "value": "Use gh:owner/repo, gh:owner/repo@tag or an https:// address.",
+    "description": "Settings > Playback > Player HUD: The line under the page title when the typed address is not one of the accepted forms. The forms are typed as they are."
+  },
+  "settings.hud.address_lan": {
+    "value": "A plain http:// address must be a device on your home network, like 192.168.1.20.",
+    "description": "Settings > Playback > Player HUD: The line under the page title when a plain http:// address was typed that is not a device on the home network (a private address such as 192.168.1.20)."
+  },
+  "settings.hud.fetching": {
+    "value": "Downloading…",
+    "description": "Settings > Playback > Player HUD: The detail line of the install-from-address row while the package is downloading."
+  },
+  "settings.hud.fetch_not_found": {
+    "value": "Nothing at that address",
+    "description": "Settings > Playback > Player HUD: The line under the page title when the address answered that there is nothing there (HTTP 404)."
+  },
+  "settings.hud.fetch_unreachable": {
+    "value": "Couldn't connect to that address",
+    "description": "Settings > Playback > Player HUD: The line under the page title when the TV could not connect to the typed address."
+  },
+  "settings.hud.fetch_certificate": {
+    "value": "The TV's certificate check failed for that address",
+    "description": "Settings > Playback > Player HUD: The line under the page title when the TV's own certificate check refused the typed address's certificate."
+  },
+  "settings.hud.too_large": {
+    "value": "That file is too large",
+    "description": "Settings > Playback > Player HUD: The line under the page title when the file is larger than a HUD package may be."
+  },
+  "settings.hud.not_a_hud": {
+    "value": "That isn't a HUD package",
+    "description": "Settings > Playback > Player HUD: The line under the page title when the file is not a HUD package (it does not parse as one)."
+  },
+  "settings.hud.offer_body": {
+    "value": "This package was downloaded from an address and has not been reviewed. It changes how the playback controls look.",
+    "description": "Settings > Playback > Player HUD: The body of the install question for a package downloaded from an address."
+  },
+  "settings.hud.offer_from": {
+    "value": "From {host}",
+    "description": "Settings > Playback > Player HUD: The prompt line naming where a downloaded package came from. {host} is the address's host name.",
+    "args": {
+      "host": "str"
+    }
+  },
+  "settings.hud.offer_dev": {
+    "value": "Development source",
+    "description": "Settings > Playback > Player HUD: The prompt label for a package fetched over plain http:// from a device on the home network (a development source)."
+  },
+  "settings.trace.section": {
+    "value": "Diagnostics",
+    "description": "Opt-in local playback diagnostic recording; settings.trace.section"
+  },
+  "settings.trace.title": {
+    "value": "Record playback diagnostics",
+    "description": "Opt-in local playback diagnostic recording; settings.trace.title"
+  },
+  "settings.trace.detail": {
+    "value": "Local: up to 60s / 8 MiB. May slow playback.",
+    "description": "Opt-in local playback diagnostic recording; settings.trace.detail"
+  },
+  "settings.trace.export": {
+    "value": "Save diagnostic log",
+    "description": "Opt-in local playback diagnostic recording; settings.trace.export"
+  },
+  "settings.trace.export_detail": {
+    "value": "Local recording and app log for support.",
+    "description": "Opt-in local playback diagnostic recording; settings.trace.export_detail"
+  },
+  "settings.trace.delete": {
+    "value": "Delete diagnostic recordings",
+    "description": "Opt-in local playback diagnostic recording; settings.trace.delete"
+  },
+  "settings.trace.off": {
+    "value": "Off",
+    "description": "Opt-in local playback diagnostic recording; settings.trace.off"
+  },
+  "settings.trace.recording": {
+    "value": "Recording",
+    "description": "Opt-in local playback diagnostic recording; settings.trace.recording"
+  },
+  "settings.trace.saved": {
+    "value": "Recorded",
+    "description": "Opt-in local playback diagnostic recording; settings.trace.saved"
+  },
+  "settings.trace.exported": {
+    "value": "Saved",
+    "description": "Opt-in local playback diagnostic recording; settings.trace.exported"
+  },
+  "settings.trace.unavailable": {
+    "value": "Unavailable",
+    "description": "Opt-in local playback diagnostic recording; settings.trace.unavailable"
+  },
+  "settings.trace.failed": {
+    "value": "Failed",
+    "description": "Opt-in local playback diagnostic recording; settings.trace.failed"
+  },
+  "settings.trace.saving": {
+    "value": "Saving",
+    "description": "Local playback diagnostics save in progress."
+  },
+  "settings.hud.browse": {
+    "value": "Browse HUDs",
+    "description": "Player HUD gallery: browse"
+  },
+  "settings.hud.gallery": {
+    "value": "HUD gallery",
+    "description": "Player HUD gallery: gallery"
+  },
+  "settings.hud.gallery_copy": {
+    "value": "Find a look for your playback controls.",
+    "description": "Player HUD gallery: gallery copy"
+  },
+  "settings.hud.preview": {
+    "value": "Preview",
+    "description": "Player HUD gallery: preview"
+  },
+  "settings.hud.use": {
+    "value": "Use HUD",
+    "description": "Player HUD gallery: use"
+  },
+  "settings.hud.about": {
+    "value": "About this HUD",
+    "description": "Player HUD gallery: about"
+  },
+  "settings.hud.loading": {
+    "value": "Loading HUDs…",
+    "description": "Player HUD gallery: loading"
+  },
+  "settings.hud.empty": {
+    "value": "No HUDs are available for this app and language.",
+    "description": "Player HUD gallery: empty"
+  },
+  "settings.hud.gallery_install_question": {
+    "value": "Install this HUD?",
+    "description": "Player HUD gallery: gallery install question"
+  },
+  "settings.hud.gallery_install_body": {
+    "value": "Your current HUD will stay selected.",
+    "description": "Player HUD gallery: gallery install body"
+  },
+  "settings.hud.revoked": {
+    "value": "This HUD was withdrawn.",
+    "description": "Player HUD gallery: revoked"
+  },
+  "settings.hud.update": {
+    "value": "Update",
+    "description": "Player HUD gallery: update"
+  },
+  "settings.hud.cached": {
+    "value": "Catalog checked: {date}",
+    "description": "Player HUD gallery: cached",
+    "args": {
+      "date": "str"
+    }
+  },
+  "settings.hud.author": {
+    "value": "Creator",
+    "description": "Player HUD gallery: author"
+  },
+  "settings.hud.version": {
+    "value": "Version",
+    "description": "Player HUD gallery: version"
+  },
+  "settings.hud.license": {
+    "value": "License",
+    "description": "Player HUD gallery: license"
+  },
+  "settings.hud.download": {
+    "value": "Download size",
+    "description": "Player HUD gallery: download"
+  },
+  "settings.hud.compact": {
+    "value": "Compact",
+    "description": "Player HUD gallery: compact"
+  },
+  "settings.hud.expanded": {
+    "value": "Chapters & info",
+    "description": "Player HUD gallery: expanded"
+  },
+  "settings.hud.up_next": {
+    "value": "Up Next",
+    "description": "Player HUD gallery: up next"
+  },
+  "settings.hud.unavailable": {
+    "value": "This HUD is no longer available in the catalog.",
+    "description": "A catalog refresh removed the package a detail view was showing. Its preview remains viewable; installation is disabled."
+  },
+  "settings.hud.unavailable_value": {
+    "value": "Unavailable",
+    "description": "Player HUD gallery: the value of a disabled Install row when the catalog no longer lists the package (its sentence is settings.hud.unavailable)."
+  },
+  "settings.hud.catalog_cached": {
+    "value": "Couldn't refresh HUDs. Showing the saved catalog.",
+    "description": "Gallery index-refresh failure; does not claim the device is disconnected and does not disable explicit package downloads."
+  },
+  "settings.hud.catalog_unavailable": {
+    "value": "Couldn't load HUDs. Try again later.",
+    "description": "Gallery index-refresh failure; does not claim the device is disconnected and does not disable explicit package downloads."
+  },
+  "settings.hud.remove_named": {
+    "value": "Remove {name}",
+    "description": "Settings > Playback > Player HUD: the label of an installed package's removal row; {name} is the package's own name (draft copy).",
+    "args": {"name": "str"}
+  },
+  "settings.hud.remove_detail": {
+    "value": "Deletes this HUD from the television. If it was in use, the built-in HUD is used instead.",
+    "description": "Settings > Playback > Player HUD: the sentence beside a removal row while it has focus (draft copy)."
+  },
+  "settings.hud.withdrawn_detail": {
+    "value": "The author withdrew this HUD, so it can't be used. Choose another HUD, or remove this one.",
+    "description": "Settings > Playback > Player HUD: beside a withdrawn HUD's row while it has focus: why it cannot be used and what to do."
+  },
+  "settings.hud.unfit_detail": {
+    "value": "This HUD doesn't fit in {language}, so the built-in HUD is shown instead. Choose another HUD, or switch to a language it fits.",
+    "description": "Settings > Playback > Player HUD: beside a HUD that does not fit the current language while its row has focus. {language} is the language's own name.",
+    "args": {"language": "str"}
+  },
+  "settings.hud.newer_detail": {
+    "value": "This HUD was made for a newer PlxNative. Update the app to use it, or choose another HUD.",
+    "description": "Settings > Playback > Player HUD: beside a HUD made for a newer app while its row has focus."
+  },
+  "settings.hud.older_detail": {
+    "value": "This HUD uses a format this version no longer reads. Look for an updated version of it, or choose another HUD.",
+    "description": "Settings > Playback > Player HUD: beside a HUD in a format this version no longer reads while its row has focus."
+  },
+  "settings.hud.app_range_detail": {
+    "value": "The author says this HUD doesn't run on this version of PlxNative. Look for a version made for it, or choose another HUD.",
+    "description": "Settings > Playback > Player HUD: beside a HUD that says it does not run on this app version while its row has focus."
+  },
+  "settings.hud.file_detail": {
+    "value": "This file can't be installed. Replace it in the HUD folder with a valid HUD package, or delete it.",
+    "description": "Settings > Playback > Player HUD: beside a file in the HUD folder that cannot be installed while its row has focus."
+  },
+  "settings.hud.preview_detail": {
+    "value": "See how this HUD looks while you watch.",
+    "description": "Player HUD gallery: the sentence beside the Preview row while it has focus."
+  },
+  "settings.hud.use_detail": {
+    "value": "Use this HUD for the playback controls.",
+    "description": "Player HUD gallery: the sentence beside the Use HUD row while it has focus."
+  },
+  "settings.hud.install_detail": {
+    "value": "Download this HUD to the television. Your current HUD stays selected.",
+    "description": "Player HUD gallery: the sentence beside the Install row while it has focus."
+  },
+  "settings.hud.update_detail": {
+    "value": "Download the newer version of this HUD. It replaces the one installed.",
+    "description": "Player HUD gallery: the sentence beside the Update row while it has focus."
+  },
+  "settings.hud.about_detail": {
+    "value": "Who made this HUD, its version, license and download size.",
+    "description": "Player HUD gallery: the sentence beside the About this HUD row while it has focus."
+  },
+  "settings.playback.intro_skip": {
+    "value": "Skip intros",
+    "description": "Playback marker skipping preference or cancellation action."
+  },
+  "settings.playback.credits_skip": {
+    "value": "Skip credits",
+    "description": "Playback marker skipping preference or cancellation action."
+  },
+  "settings.playback.marker.manual": {
+    "value": "Manual",
+    "description": "Playback marker skipping preference or cancellation action."
+  },
+  "settings.playback.marker.automatic": {
+    "value": "Automatic",
+    "description": "Playback marker skipping preference or cancellation action."
+  },
+  "settings.playback.intro_skip.copy": {
+    "value": "Disabled hides the skip button. Manual offers Skip Intro. Automatic skips after five seconds unless you choose Watch Intro. Saved for this profile.",
+    "description": "Playback marker skipping preference or cancellation action."
+  },
+  "settings.playback.credits_skip.copy": {
+    "value": "Disabled hides Skip Credits. Manual keeps the current credit controls. Automatic skips after five seconds unless you choose Watch Credits. Next episode settings still control what plays next; their Up Next countdown is independent.",
+    "description": "Playback marker skipping preference or cancellation action."
+  },
+  "settings.support.section": {
+    "value": "Support",
+    "description": "Settings root group: privacy, diagnostics, legal notices and About."
+  },
+  "settings.diagnostics.detail": {
+    "value": "Record playback diagnostics and save a log for support.",
+    "description": "Settings root: the sentence beside the Diagnostics row."
+  },
+  "settings.libraries.more": {
+    "value": "Libraries you leave out stay on your Plex server and on your other devices.",
+    "description": "Settings root: second sentence beside Favorite libraries (proposed copy)."
+  },
+  "settings.playback.group_video": {
+    "value": "Video",
+    "description": "Header of the first group on the Video & playback page: default quality, Direct Play, Dolby Vision. One word."
+  },
+  "settings.playback.group_player": {
+    "value": "Player",
+    "description": "Header of the second group on the Video & playback page: the in-player settings (skip interval, D-pad seeking, HDR overlay, intro and credits skip, Player HUD). One word."
+  },
+  "settings.playback.group_up_next": {
+    "value": "Up next",
+    "description": "Header of the third group on the Video & playback page: what happens after an episode (next episode, Continue Watching). Short phrase."
+  },
+  "settings.audio.group_audio": {
+    "value": "Audio",
+    "description": "Header of the first group on the Audio & subtitles page: the preferred audio language. One word."
+  },
+  "settings.audio.group_subtitles": {
+    "value": "Subtitles",
+    "description": "Header of the second group on the Audio & subtitles page: subtitles mode, language and forced subtitles. One word."
+  },
+  "settings.audio.group_look": {
+    "value": "Look",
+    "description": "Header of the third group on the Audio & subtitles page: how subtitles look (size and position). One short word."
+  },
+  "settings.playback.overridden_value": {
+    "value": "Overridden",
+    "description": "Trailing value of the Default quality row while Force Direct Play is on: the choice is overridden. One short word."
+  },
+  "settings.audio.page_copy": {
+    "value": "Audio and subtitle language preferences sync with your Plex account. Playback settings belong to each profile.",
+    "description": "Sentence beside the Audio & subtitles page when no row has a sentence of its own: the account preferences sync with Plex, the Look group belongs to each profile. Two sentences."
   }
 }

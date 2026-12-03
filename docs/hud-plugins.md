@@ -39,7 +39,7 @@ HUD drawing and state
 - F3. The draw path reads process globals, not values: `TX.paused` (`player_hud.rs:2095`, `:1847`); in
   `Playbar::live` `TX.scrub_ns` `:1826`, `playpos_ns()` `:1833`, `seek_display_ns()` `:1836`,
   `duration_ns()` `:1850`; `draw_scrub_preview` `TX.scrub_ns` `:2204`; `ClockWarm` `:93-97`; `slot()`
-  `:905-906`; `busy()` `:1047`; `caption_geometry` `:151`; the bitmap path `:345`. The three player
+  `:905-906`; `busy()` `:1047`; the bitmap path `:345`. The three player
   reads are `SHARED.*.load` (`media/src/player/mod.rs:682-696`).
 - F4. App-owned state logic already sits in its own functions: `slot_for` `:878`, `slot` `:899`,
   `standin_left_the_ring` `:934`, `busy_surface` `:977`, `readout_owns_frame` `:1010`,
@@ -52,7 +52,9 @@ HUD drawing and state
   (`:493-497`), `BTN_MORE = BTN_N - 1` (`:670`), `pub enum Action { Previous, Next, Subtitles, Audio,
   More }` (`:731`). `Controls::enabled` (`:758-761`): Previous and Next by their own flags, the other
   three always; `Controls::pair` (`:755-757`) makes Previous/Next come and go together;
-  `Controls::icon` swaps in `Icon::Restart` for Previous (`:772-776`).
+  `Controls::icon` once swapped in `Icon::Restart` for Previous from five seconds in; it no longer
+  does, and `Controls` has no `restart` field: Previous is the previous episode of the play queue and
+  nothing else, so it is enabled exactly when the playing row has a predecessor.
 - F7. Row identity is an INDEX: `Controls::action(i)` (`:767-771`), `ControlSlot::items()` 5/2/1
   (`:804-809`), `RowPop = CtlPop<{ BTN_N as usize }>` (`:512`), element ids `ELEM_SCRUB 0` `:1384`,
   `ELEM_ROW_BASE 10` `:1387`, `ELEM_TAB_BASE 20` `:1389`, `ELEM_FAILURE_BASE 30` `:1397`. Up Next
@@ -185,8 +187,9 @@ Captions
   `text_style.rs:68`, `:192-195`; `screens/src/player/ass_subtitles.rs:271` (test `:398`);
   `media/src/player/ass/tests/synth.rs:443-447`; `plex/src/plex/session.rs:1076` (doc). Media cannot name
   appkit (`ci/module-layers.ini` `[media] uses = base machine platform gfx net plex telemetry data`).
-  Captions draw first and the HUD over them (`screens/src/player/mod.rs:1513-1525`, `:1539-1541`), so
-  today an open Info card (top 668) or strip (684) covers a caption lifted to 780.
+  Captions drew first and the HUD over them (`screens/src/player/mod.rs:1513-1525`, `:1539-1541`), so
+  an open Info card (top 668) or strip (684) covered a caption lifted to 780 until PR17, which lifts the
+  caption clear of it and draws it above the section (section "Captions").
 - F29. `SAFE` = x 96..1824, y 54..1026 (`ui/src/consts.rs:32`, `:41`, `:94-99`); its doc exempts grounds:
   "a full-bleed hero backdrop ... a scrim, the page ground ... are supposed to reach the panel edge ...
   What must be inside is what the viewer has to read or press" (`:88-93`).
@@ -237,11 +240,12 @@ Other subsystems the plan touches
   (`:463-467`); the jail conf files are not vendored (`git ls-files | grep -i jail`); USB appears in neither
   `docs/distribution.md` nor `docs/two-installs.md` (`grep -i usb`).
 - F40. Net: `net/src/net.rs:2102-2104` refuses a redirect-following request that carries caller headers;
-  the only redirect door is `https_get_public(url)` with no headers and no body bound (`:2839-2840`),
+  the redirect doors are `https_get_public(url)` (no headers, no body bound) and, since PR11,
+  `https_get_public_bounded(url, max_body)` (the same request with `Some(max_body)`),
   `PUBLIC_MAX_REDIRECTS = 5` (`:146`); curl 7.53.1 (`:2098`). App text entry is `src/textinput.rs`; a QR
   encoder is `ui/src/qr.rs`. The site is static GitHub Pages (`site/CNAME`, `.github/workflows/pages.yml`).
-- F41. Crypto and parsing: no signature crate (`grep ed25519|minisign|ring =|signature` over every
-  `Cargo.toml` prints nothing); `plx_base` has `sha256`, `b64`, `spki`; a duplicate-key-preserving JSON
+- F41. Crypto and parsing: before PR14 there was no signature crate (`grep ed25519|minisign|ring =|signature` over every
+  `Cargo.toml` printed nothing; PR14 added `ed25519-compact` to `plx_data`); `plx_base` has `sha256`, `b64`, `spki`; a duplicate-key-preserving JSON
   reader exists, private (`ui/src/rec/strict_json.rs`, `mod strict_json;` at `ui/src/rec.rs:40`); no JSON
   Schema crate (`grep -c 'name = "schemars"\|name = "jsonschema"' Cargo.lock` prints 0); `plx_ui` already
   depends on `serde_json` (`ui/Cargo.toml:50`). The lint host is the existing `plxnative-sim` bin
@@ -262,8 +266,8 @@ Other subsystems the plan touches
   `draw_title`, `Playbar`/`draw_playbar`, `TransportButton`, `TabPill`, `skip_pill::draw_at`). The trailer
   keeps drawing through those primitives at classic geometry (F35); a user HUD does not restyle trailers.
 - D3. **The contract has two halves, versioned together**: `HudModel`, a per-frame read-only snapshot of
-  exactly the values presentation reads (every F3 global becomes a field `src/app/run.rs` fills once a frame and
-  pushes into the player screen as a value, as it already pushes `busy` and `transport`, `run.rs:2805-2816`: the screen
+  the values presentation and automatic-skip timing read (every F3 global becomes a field `src/app/run.rs`
+  publishes before input/Tick and refreshes before drawing, alongside `busy` and `transport`: the screen
   is a machine and reads no global, `docs/sans-io.md`), and `HudGeometry`, what the compiled layout reports back (group, item and section rects, the
   caption band, the menu anchors, the safe-area rects). The FocusEngine groups, the pointer stops, the
   caption lift, both menus and the overscan audit read `HudGeometry` only. `HudMotion` (the springs,
@@ -293,8 +297,9 @@ Other subsystems the plan touches
     More, the Info card's two actions.
   A key-less command that no control carries in any state the viewer can reach is FOLDED by the app into
   the app-owned More menu as a row (`more_menu::Action` gains a `Hud(HudCommand)` variant in place; the
-  menu still only reports, and `apply_more_action` hands it to the same performer a placed control
-  uses, F16). The ONE required control is the More opener (`open_more`), in the root state (compact,
+  menu reports `Action::Hud(command)`, the overlay closes More and asks `PlayerReq::Command`, and
+  `perform_hud_command` runs it, the performer a placed control uses, F16; `apply_more_action` never receives a
+  folded row). The ONE required control is the More opener (`open_more`), in the root state (compact,
   Discs slot): More holds Stats for nerds, which is how bug reports leave TVs (F16), and it is the home
   of every folded command, so it cannot fold into itself. Section "Reachability" defines the state graph;
   classic passes it as it is.
@@ -304,13 +309,44 @@ Other subsystems the plan touches
   transport middle is hidden while it is open (F2, F18). The reference keeps the row live beside the strip
   and opens both sections at once. So `layout.sections` is `"modal"` (one section at a time, opening one
   closes the other; focus that leaves the open section's own groups by a direction closes it; classic) or
-  `"inline"` (any set may be open; focus travels freely; the reference). In both, OK on a control
+  `"inline"` (any set may be open; focus travels freely: Up and Down walk the drawn order, below; the reference). In both, OK on a control
   carrying `toggle_section` toggles that section, BACK closes the most recently opened section and then
   hides the HUD as today, the HUD stays up while a section is open, opening Chapters seats focus on the
   chapter containing the shown position (from `HudModel`, not the global, F24), opening Info seats on its
   first action when the package places one, and a failed playback closes every section (today's
   `survives_failure` is false for both, F18). Without a stated policy the FocusEngine would just move focus
   to the tabs and leave classic's strip open, a behaviour change.
+  **Sections move as the panels did.** Each section has its own `PopoverMotion` (the appear spring the panels'
+  surfaces ran), pointed at the logical set (`HudState::sections`) and stepped at the screen's tick, never in a
+  draw. The frame that presents a section draws it at appear 0 (`hold_one_frame`); everything the section paints is
+  ONE layer, faded by the appear and raised by `Popover::RISE * (1 - appear)`; the tabs, the scrim and the
+  title/bar/row stay outside it. A close drops the section from the logical set at once (stops, hit rects,
+  FocusEngine groups and keys read that set) and the draw keeps it, fading, until its spring is out (the
+  Chapters Shelf with it). A failed playback, a stop and the page leaving cut it (`PopoverMotion::at(0.0)`),
+  as `ModalStack::hide` did. A **modal** package gives the transport and any stand-in back at the dismissal
+  frame as STOPS and hit rects (the logical set decides them, so a key lands on the row at once); their PIXELS
+  come back on the `page` spring, below, over the section's fade. An **inline** package lays the section's bands under the transport's, so the ops stacked above an
+  appearing or fading section are drawn `(1 - appear) * h` lower than their rest position in the
+  presented-mask state, `h` being the lift the compiler's own layout gives that band (its box with the section
+  against its box without it, a keyed `gap_before` included): at appear 0 the block stands where the closed
+  state puts it and the mask drops without a jump. Their hit rects and focus stay at rest, and an inline
+  package keeps the discs, not a stand-in, until the last section has faded.
+  **The page moves too, and the package is not asked.** One more spring, `HudMotion::page` (a `PopoverMotion`), runs
+  to 1 while ANY section is wanted and to 0 otherwise; a switch between two modal sections keeps it at 1, and it
+  holds one frame exactly when a section opens from nothing. It is pointed with the sections' springs, stepped
+  beside them under the same dismissed-frame rule and cut with them. A TRANSPORT band (one whose `when` names no
+  `panel.*` term) is drawn by where the journey finds it, the compact state at one end and the open section states
+  at the other: in the compact state only, it fades out on `1 - page`; in the open states only, it fades in on
+  `page` (in only some of them, on those sections' own appear); in both, it TRAVELS. An inline package's band
+  travels by the lift above, unchanged; a modal package's from its y in the compact state, `C`, to `M`, the mean of
+  its y in the open states weighted by each section's appear, as `y = C + page * (M - C)`, so one expression
+  covers an opening, a close, a switch between sections whose tabs stand at different ys, and a press that turns a
+  motion round with no jump. Hit rects, stops and focus stay at their logical rest, as the inline lift's do. A
+  scrim whose rect differs between the two ends moves its top edge on the same clock (an inline one on the lift's,
+  since `page` is already 1 when a second section opens); a `fixed` scrim stands still. Settled springs draw
+  exactly the state they stand on, so classic's census is unchanged. A package that lays its tabs above its
+  section gets a rising tab bar and a fading title for nothing it wrote; a package that lays them below gets
+  what classic gets.
 - D7. **Stand-ins draw only with no section open, as today.** `slot_for` depends only on the marker
   (F19), so Skip or Up Next can become due while a section is open; today such a stand-in waits, because
   the row only draws under `transport` (F1, F2). That rule is kept: while any section is open the row
@@ -318,16 +354,17 @@ Other subsystems the plan touches
   is false behind any overlay or open section, F19), and the stand-in takes its segments when the last
   section closes, if the marker is still active.
 - D8. **The caption band is derived from the COMPACT state only, one value per package.** Today the
-  ceiling is the fixed 780 whenever the HUD is up, and an open card or strip covers a lifted caption (F28).
+  ceiling is the fixed 780 whenever the HUD is up and no section is open; with a section open the caption rises
+  clear of it and draws over the section (section "Captions clear of an open section").
   A band that moved per section would move classic's captions in its info and chapters states and break
   pixel identity there. So the band is the union over the compact state's slot states (Discs, Up Next,
-  Skip), measured on DRAWN extents, and sections may cover captions exactly as classic's do today. Lifting
-  captions clear of an open section is a separate, owner-gated PR (PR17), because it changes classic's
-  frames. Section "Captions" has the arithmetic.
+  Skip), measured on DRAWN extents, and the base band does not move with a section. Lifting captions
+  clear of an open section is a separate, owner-gated PR (PR17), because it changes classic's frames: it
+  is a RISE on top of the band while a section is open, not a different band (section "Captions").
 - D9. **Menu placement is derived from the opener's compiled rect by ONE shared placer in
   `ui/src/popover.rs`, extended in place for every caller.** No player-local placer. A package cannot hint
   the side: in 1.0 the only anchor is `bottom` (D13), so a hint carries no information the room test does
-  not already have, and a derived placement keeps every menu legal by construction. 1.1's top anchor can
+  not already have, and a derived placement keeps every menu legal by construction. a future top anchor can
   add a hint if the room test then needs one. Section "Menus and other HUD popovers".
 - D10. **App-owned text never elides; server text may.** A text cell bound to an app label or an
   app-formatted value hugs its measured width (it takes no `w` and no `max_lines`), lint measures it in
@@ -358,13 +395,14 @@ Other subsystems the plan touches
   `RESUME_FILL`, because a hue the token set lacks must not borrow a role that has another job.
 - D13. **Placement is bottom-anchored in 1.0.** `layout.anchor` accepts only `"bottom"`. A top HUD needs a
   second caption keep-out that pushes top-positioned cues DOWN, a media-layer change to every F28 reader;
-  format 1.1 can add it. Top DECOR with bottom controls is legal.
+  a later HUD format can add it. Top DECOR with bottom controls is legal.
 - D14. **Storage is per install and never shared between flavours**, for the session file's reason (F39):
   a debug build's unreviewed sideload must never reach stable.
 - D15. **The HUD choice is a `Profile` setting** with an install-wide fallback key (F32). A missing or
   invalid selection falls back to `builtin:classic` for that playback; after a sign-out the profile key is
-  gone (F32) and the fallback, default `builtin:classic`, applies. The selection resolves at playback start
-  only, so an install never races a playing HUD.
+  gone (F32) and the fallback, default `builtin:classic`, applies. The selection is compiled when it becomes the
+  resolved selection, on the first tick no player is up (the Settings page's Select, or a seat change), never at
+  install (an install only runs `admit`); playback draws whatever is compiled and never waits for a compile to start.
 - D16. **Registry: a Git repository for submission, a static content-addressed index for TVs.** TVs never
   read Git or the GitHub API.
 - D17. **Sideload: typed address first, drop folder second**, both with primitives that work under both
@@ -378,7 +416,7 @@ app (src/)               runners: HudStore effects -> net fetch / storage worker
 screens/player           Focusable and pointer stops read HudGeometry; the page draws through player_hud::render::draw(&Compiled, &Frame, ..)
 appkit/player_hud/       state.rs (F4 logic, unchanged), model.rs (HudModel), motion.rs (HudMotion),
                          render.rs (compiled draw list -> shared widgets), geometry.rs (HudGeometry),
-                         command.rs (HudCommand, enabled predicates); builtin:classic is hud_format/fixtures/classic.plxhud.json,
+                         command.rs (HudCommand, enabled predicates); builtin:classic is hud_format/fixtures/classic.plxhud,
                          embedded as hud_format::BUILTIN_CLASSIC
 appkit/hud_format        schema descriptor table, strict parser, validator, SVG-subset checker, layout compiler
 data/hudpacks            HudStore machine (new [data] member): installed set, selection (the index cache joins in PR13); pure; never parses
@@ -389,28 +427,75 @@ ui/popover               the shared anchored placer (D9), used by the player men
 - Layers (F30): `hud_format` is in appkit because the vocabulary (`ControlSlot`, the Up Next pair, the
   commands) is defined there and a ui copy would be a second definition. `data::hudpacks` is added to
   `[data] members` with a `docs/module-layers.md` line. It never parses: it hashes the bytes itself and asks
-  for the verdict with a `HudEffect::Validate`; the runner calls `plx_appkit::hud_format::{parse, compile}`
+  for the verdict with a `HudEffect::Validate`; the runner calls `plx_appkit::hud_format::admit::admit`
+  (parse, the package-level invariants, the app's format range; it compiles nothing, so install never compiles)
   and answers `HudEvent::Validated { tag, sha, verdict }`, with the data-owned `Verdict { Loadable(Meta),
   Unloadable(Meta, Unloadable), Invalid }` (`Meta` is id, name, version, format; `Unloadable` is
   `NewerFormat`, `OlderFormat` or `AppRange`). The supported format range stays with the runner, which owns the
   validator: the store is handed no range.
-- Per frame the renderer walks a flat `Vec<DrawOp>` and reads `HudModel` fields: no parsing, allocation or
-  hashing; all text goes through `measure`, which `player_hud/render.rs` takes from its `Frame` and passes to each
-  text draw.
+- Per frame the renderer walks a flat `Vec<DrawOp>` and reads `HudModel` fields: no parsing or hashing; all text
+  goes through `measure`, which `player_hud/render.rs` takes from its `Frame` and passes to each text draw. The one
+  deliberate exception is an open section's text group (`CompiledState::groups`, `sections::group`): it re-stacks
+  from the heights it really wraps at draw time and allocates its item list each frame, so the one- and two-section
+  ceilings in "Cost" (PR19's pairs 4 to 7; PR8 measured those states but stored no ceiling) are taken on states
+  run with it in the loop.
 - Package icons are rasterized through the same `plx_gfx::svg::rasterize` (F36); their textures belong to
   the `CompiledHud` instance `App` hands the player screen and are released when the HUD changes. The
   icon draw API takes `IconRef { Builtin(Icon), Pack(PackIcon) }`; no second cache, no new global.
 
 ## Package format 1.0
 
-One UTF-8 JSON file, `*.plxhud.json`, assets inline, no archive (so no zip or tar parser on untrusted
-input). Parsed strictly: unknown keys and duplicate keys are errors, through the duplicate-key-preserving
-reader of F41, made a shared `pub` module of `plx_ui`. Coordinates are on the logical 1920x1080 canvas
-(`base/src/surface.rs:47-48`); the existing scaling to the drawable size applies unchanged.
+A `.plxhud` file is a bounded canonical ZIP32 archive. Authors edit a directory containing
+`manifest.json`, the HUD document and separate SVG masks. The native `--hud-pack` command takes one
+bounded snapshot and produces the exact artifact that lint, previews, installation and publication use.
+Every member's original bytes are preserved, including JSON key order.
 
-Top level: `format`, `id` (reverse-DNS, `[a-z0-9.-]`; the built-in's own file is the one other id that parses, `builtin:classic`, which proves nothing about where a file came from: a store that takes files from outside refuses it), `version` (semver), `name`, `author`, `license`,
-optional `app` (`min`/`max`), optional `$schema` (the schema URL, for editors; accepted, its value ignored), optional
-`palette`, `assets`, `layout`.
+The manifest owns `package_format`, `id`, `version`, `name`, `author`, `license` and
+`hud: {format, entry}`. Optional fields are `resources`, `notices`, `app` and `$schema`.
+`package_format` and `hud.format` independently start at `"1.0"`. `id` is reverse-DNS, with
+`builtin:classic` reserved for the embedded package. External installation refuses that reserved id.
+`version` is the plugin's semver. `resources` maps logical ids to package-root-relative file paths.
+`notices` lists UTF-8 legal text members. Each member has exactly one inventory owner, every inventory
+path exists, every resource is used by the HUD, and additional archive members are rejected.
+
+The HUD document owns required `layout` and optional `palette` and `$schema`. Its SVG references use
+logical resource ids. Icon and face roles validate their resources as the existing SVG alpha-mask subset.
+Identity and resource inventory have one owner in the manifest. Strict parsing rejects unknown and
+duplicate keys in both documents, using the shared duplicate-preserving JSON reader. The schema URLs
+are `https://plxnative.com/hud/schema/manifest/1.0.json` and
+`https://plxnative.com/hud/schema/hud/1.0.json` or `https://plxnative.com/hud/schema/hud/1.1.json`. Each optional `$schema` must agree with its document.
+
+The initial archive profile is STORE-only. Entries and central records are in ascending ASCII path order.
+ZIP flags, compression, disk numbers, comments, extras and internal attributes are zero. Version-needed
+and the made-by version are 10, the made-by system is Unix 3, timestamps are 1980-01-01 00:00:00 and
+external attributes encode regular mode 0100644. CRC32 and equal compressed/uncompressed lengths are
+checked. Local headers, payloads, central records and EOCD cover the complete artifact contiguously.
+Directories, symlinks, encryption, descriptors, ZIP64, prefixes, gaps, overlaps and trailing data are refused.
+A preflight checks every actual central record and all checked-u64 ranges before constructing the pinned
+`zip = 9.2.2` reader with default features disabled. The same library writes canonical archives.
+
+Paths contain slash-separated segments matching `[a-z0-9][a-z0-9._-]*`, up to 128 ASCII bytes and
+eight segments. Trailing dots and DOS-reserved basenames are rejected. Absolute paths and traversal
+cannot be represented. Directory snapshots open each member through directory descriptors with
+no-follow semantics on every component beneath the selected root.
+
+Package 1.0 bounds are 2 MiB for the complete artifact, 1 MiB of aggregate member payloads, 64 KiB for the manifest,
+64 KiB for the central directory and 128 members. HUD 1.0 retains a 1 MiB JSON source cap, a shared
+16 MiB pre-allocation JSON decoding budget across both documents, 16 KiB per SVG and eight paths
+per SVG. These source/container budgets are separate from the renderer's existing decoded geometry,
+cost and texture limits. Later package minors may increase transport/inventory capacities while older
+declared profiles retain their bounds. New resource semantics and decoding budgets belong to HUD
+minors. Bitmap images, plugin fonts and localized plugin text require those future contracts.
+
+The full archive's SHA256 binds installation, confirmation, compile-cache identity and catalog publication.
+The archive is the authoritative stored object. The worker reads and resolves it once per selection
+attempt, then the fit, price and compile stages share its immutable typed value. SVG CPU bytes are
+Arc-owned by the compiled result. Existing first-draw rasterization and process-lifetime SVG texture
+caching keep their current behavior. Frames perform no archive parsing, filesystem reads or decompression.
+Classic has an authored source directory and a checked-in canonical archive produced by the same packer,
+with byte-for-byte reproducibility tests and the same loader as installed packages.
+
+Coordinates use the logical 1920x1080 canvas and the shared drawable-size scaling.
 
 `layout`: `anchor` (`"bottom"`), `inset` (a space token or px above `SAFE`'s bottom), `x_inset` (from
 `SAFE`'s sides), `band` (`"controls"` or `"block"`, D8), `sections` (`"modal"` or `"inline"`, D6),
@@ -448,9 +533,15 @@ also legal on a `vstack` cell and on a control item), and exactly one of:
   `badges` (ordered subset of `content_rating audio_format cc sdh ad`), `size`}: content rating appears
   in `order` OR `badges`, never both; all of it is fitted by `ChipRow` (moved out of `info_panel.rs` into a
   shared appkit module), which drops whole chips tail first;
-- `vstack` {`gap`, `w`, `cells`}; `spacer` {`w`};
+- `vstack` {`gap`, `w`, `cells`}; `spacer` {`w`}. The compiler places a `vstack`'s children at their WORST case
+  (a `text` at `max_lines` x `leading`, a `facts` row at the badge height `BADGE_H` or its line, whichever is taller), which
+  is what lint, Cost and the census read. A `vstack` of text, `facts` and static children in an open section is also
+  a GROUP (`CompiledState::groups`): the renderer restacks it at draw time through the shared `VStack`, in cap-top
+  coordinates, from the heights it really wraps, so a block with no text (`max_lines` above 1, empty) and a `facts`
+  row that keeps no chip take no room and no gap, as the Info card's own stack does, and the group never leaves
+  its worst-case rect. A `vstack` that holds the title pair, a control or a nested cell stays static;
 - `playbar` {`w`, `fill`, `track`, `thickness`, `knob` (`tick` classic, `always`), `clocks` (`follow_head`
-  classic, `ends`), `clock_size`, `mark` (`after_elapsed`, `busy_only`: the paused glyph may go when a
+  classic, `ends`), `clock_size`, optional `end_time_width`, `mark` (`after_elapsed`, `busy_only`: the paused glyph may go when a
   `toggle_play` control is placed; the busy spinner never goes), `grab` {`above`, `below`} (px past the track's top and
   bottom edges, default 72 and 80: classic's grab band `(SB_X, SCR_H - 270, sb_w, 160)` around the track at
   `SB_Y = SCR_H - 198`, 8 tall, `player_hud.rs:474-475`, `:1405-1407`; registered as the lowest stop, #162)}: exactly one,
@@ -459,14 +550,24 @@ also legal on a `vstack` cell and on a control item), and exactly one of:
   `CLOCK_LINE` (1.25, a ratio so a measurer cannot move a band), or `thickness` if that is taller, so no band under
   the bar lands on the clocks. The compile also emits the two clocks as rects on the line (the widest string the app
   can print, `H:MM:SS`, in the weight each is drawn in; under `follow_head` the elapsed clock travels the track, so
-  its rect is the track's width), which I4 reads as decor and I10 judges as app text. The knob and mark overhang the
+  its rect is the track's width), which I4 reads as decor and I10 judges as app text.
+  In HUD format 1.1, set `end_time_width` to reserve a right-aligned lane in px (1–1920, capped at the track width) for the remaining
+  clock, a separator dot and the localized finish time. Classic declares 320 px. The same field enables the
+  feature in installed packages: it is the package's declaration of support (`Compiled::declares_end_time`), so the
+  *Estimated end time* switch on the Player HUD settings page is listed only while the HUD in use declares it
+  (a HUD format 1.0 package cannot, `E0107`, and a 1.1 package may omit it), and the app projects no estimate for a
+  HUD that does not. I4 includes the lane in its decor census and I10 checks the combined run in
+  both hour cycles. The renderer uses the plain remaining clock if the estimate is absent, the field is omitted
+  or the run would crowd the elapsed clock. The knob and mark overhang the
   track;
 - `segment` {`id`, `gap`, `items`}: one `HStack` of controls (below);
 - `strip` {`bind`: `chapters`, `w`, `card_w`, `card_h`, `gap`, `radius`, `focus`: `"ring"`, `label_align` (`centre`,
   the Shelf's default, or `leading`, D11), `card`: {`art`, `overlay`, `below`, `below_gap`}}: the chapters
   `cards::Shelf` (D11); scroll and seat app-owned. Its cards may run past `SAFE`'s side edges, culled at the screen edge
   as today (`chapters_panel.rs:140-147`; SAFE's own doc lets "a shelf peeking off" reach the edge, `ui/src/consts.rs:88-93`),
-  and the focused card is always revealed inside `SAFE` (I5);
+  and the focused card is always revealed inside `SAFE` (I5). `overlay` and `below` accept decorative cells,
+  including nested `rect`/`vstack`, images, icons, rules, text and facts. They cannot contain `segment`, `actions`,
+  `playbar` or another `strip`: the Shelf owns each card's single focus stop and chapter seek action;
 - `actions` {`axis` (`row`, the default, or `column`), `gap`, `item_h`, `min_w`, `items`}: controls inside a section,
   items shaped as a segment's. Every `button` in it takes one width: the widest label over EVERY variant its slot can
   show, shown or not, floored at `min_w`, so the column never changes width with the item (classic: floor 352, 70 tall,
@@ -485,15 +586,17 @@ collapses as `Item::absent` does, so classic's Chapters pill exists only with ch
 `2 x CONTROL_GAP`, `player_hud.rs:724-727`), `widget` (`disc`
 through `TransportButton`, `pill` through `TabPill` labelled by the command's app string, `button`
 through `widgets::Button`), `size` (px), `rest` (`film` today's, `bare` glyph only, `solid` the focused
-colours at rest, `custom` with allowed inks), `focus` (`accent` today's, `ring`: rest face plus the white
+colours at rest; `custom` is refused because format 1.0 defines no keys for its inks), `focus` (`accent` today's, `ring`: rest face plus the white
 focus ring), `face` (optional: the command's classic glyph when absent). A pair that draws one face twice (`solid` with `accent`) is rejected. Faces: an asset
-or `builtin:<icon>`; `toggle_play` takes `{playing, paused}`; `previous` takes `{default, restart}`;
+or `builtin:<icon>`; `toggle_play` takes `{playing, paused}`; `previous` takes `{default, restart}` (the `restart` face is still required and
+parsed, because published packages carry it and format 1.0 is frozen, but the app never selects it any more:
+Previous is always the previous episode and wears `default`);
 `toggle_stats` takes `{on, off}`; a `seek` with `by: "setting"` takes `{by_interval: {...}, default}`. A
 glyph's visual size is its viewBox padding over the shared `DISC_ICON_RATIO` (`ui/src/widgets.rs:1394`).
 `TransportButton` gains the `bare` rest face and the `ring` focus face in place.
-A `toggle_section` item draws a SELECTED face while its section is open (`hud_tab_state`'s second flag,
-`player_hud.rs:1587-1590`): `pill` uses `TabPill`'s own selected face, `disc` its `solid` face; the focus face wins when
-both hold. A control's `size` is a plain number, never state-keyed, at or above `MIN_CONTROL_SIZE` (26 px, derived
+A `toggle_section` item draws a SELECTED face while its section is open: `pill` uses `TabPill`'s own selected face,
+`disc` its `solid` face; the focus face wins when both hold. The face is read from the compiled state's own open bits
+(`render::section_open`, `appkit/src/player_hud/render.rs`), so it holds under both policies, with the transport live or hidden: a `toggle_section` pill's selected face is `hud_tab_state`'s second flag OR the open bit, and the compiled renderer is the only caller. A control's `size` is a plain number, never state-keyed, at or above `MIN_CONTROL_SIZE` (26 px, derived
 in PR5d from the narrowest seat the app's own screens place and pinned by a test, see "Unverified items"; it admits the
 reference's 52). A control has no alpha key and the palette is `#rrggbb` (D12), but an allow-list ink
 can be translucent (`HAIRLINE` is `with_a(WHITE, 0.10)`, `ui/src/theme.rs:949`), so a rest face's GLYPH ink, composited
@@ -506,6 +609,20 @@ Segments of one band form ONE FocusEngine Row group; Left/Right crosses segments
 other bands are other groups. Previous and Next come and go together (F6), so a centred hero stays centred
 for a movie; an absent item collapses.
 
+**Up and Down follow the drawn order.** The groups that have a stop in the current state (the bar, the control row,
+the tab pills, an open Chapters strip, an open Info section that places buttons) are ordered top to bottom by the
+rects the layout places (`player_hud::travel::order`), and each links to its neighbours both ways. A package states
+no travel and needs none: put the row above the bar and Up from the bar reaches it (classic: row, bar, tabs); put it
+below and Down does (the reference: bar, row, then an open section under the row). A group with no stop in the state
+is skipped; two groups at the same height (the `tabs` fixture's pills share the row's band) keep the order bar, row,
+tabs, strip, section. Up off the topmost group hides the transport (swallowed while a section is open, which holds it
+up) and Down off the bottom one stays put. Up or Down into the control that opened an open section lands on that
+control, a disc or a pill, as BACK does; a section no control opens (reachable through More) lands where the group
+usually seats. Only a pill is a tab: a disc that opens a section is a stop of the row, so a click on it and OK on it are
+one press of the same disc (the reference has no tab group). A modal package's open section takes the middle:
+from its tab, the direction toward the compiled page enters it; off the page toward the tabs closes it. Classic's
+tabs sit below its page, so Up enters and Down closes; tabs above the page reverse those directions.
+
 ### Commands
 
 Each maps to an action the app already performs; the performer is shared with the folded More rows (D5).
@@ -514,12 +631,12 @@ Each maps to an action the app already performs; the performer is shared with th
 |---|---|---|---|---|
 | `toggle_play` | - | the `Key::Play|Pause|PlayPause` arm, extracted to one function, PlayPause path incl. `take_target` (F13) | always | keys, OK on picture |
 | `seek` | `by`: a nonzero integer of seconds, whose sign is the direction (then `dir` is forbidden), or `"setting"`, which requires `dir`: `back` or `forward` | `commit_jump`'s `SeekBurst` and `CommitSeek`, extracted with the signed step in ns as a parameter (today `signed_step(forward)` = `scrub_step_ns() x +-1`, `seek_jump.rs:16-18`; a literal `by` passes `by x 10^9`) and a keep-HUD flag (today `self.hud.hide(false)`, `:43`): a control press keeps the HUD up and extends its linger, the hidden-HUD tap still hides it (F14) | duration known (`seek_jump.rs:39-40`) | Left/Right, FF/REW, hold |
-| `previous`, `next` | - | `queue_transport::step` (F15) | `Controls::for_item` (`player_hud.rs:749-752`): the pair is absent for a non-episode or with neither neighbour; Previous is enabled by `previous || restart` (a restart target counts), Next by `next` (F6) | none |
+| `previous`, `next` | - | `queue_transport::step` (F15) | `Controls::for_item` (`player_hud.rs:749-752`): the pair is absent for a non-episode or with neither neighbour; Previous is enabled by `previous` alone (the playing row has a predecessor in the play queue; there is no restart target any more), Next by `next` (F6) | none |
 | `open_tracks` | `tab`: `subtitles`, `audio` | `OverlayKind::Tracks { tab: 1 | 0 }` (F15) | always (F6) | none |
 | `open_more` | `page`: `root` (default), `quality`, `speed` | `OverlayKind::More { page }`; `quality` is what was `More { quality: true }` (F18); `speed` is the address PR3 added by turning that bool into `page: Option<MorePage>` (F16) | always | none |
 | `toggle_section` | `section`: `chapters`, `info` | opens or closes the section (D6) | chapters: the playing item has chapters (`chapters_panel::has_chapters`) | none |
-| `from_beginning` | - | `InfoAction::FromBeginning` (F17) | always | none |
-| `go_to_detail` | - | `InfoAction::GoToDetail(rk)`: leaves playback, opens the item's page (F17) | the playing item has a ratingKey | none |
+| `from_beginning` | - | seeks to 0 and resumes (F17) | always | none |
+| `go_to_detail` | - | leaves playback and opens the item's page (`info_panel::detail_rk`, F17) | the playing item has a ratingKey | none |
 | `toggle_stats` | - | `more_menu::Action::ToggleStats` (F16) | always | none |
 
 - `seek.by`: a literal has a static face, so no ladder-keyed map is needed, and a new rung on the app's
@@ -571,7 +688,7 @@ Up Next (`layout.up_next`): `replaces` (segment ids), `band`, `align`, `still` (
 `watch_credits` and `play_next` {`rest`, `focus`}, `countdown`
 (`fill_sweep` classic `Button::progress`, `ring` extending it in place, `bar` through
 `widgets::progress_bar` (`ui/src/widgets.rs:1478`), `numeric` through the new i18n key
-`player.up_next.seconds_left` with a `fit_report`). While `slot.kind` is UpNext or Skip in the compact
+`player.up_next.seconds_left`. The compiler reserves the widest localized label over seconds 0 through 10). While `slot.kind` is UpNext or Skip in the compact
 state, the named segments leave the frame and the focus map; the others stay. The block's INSIDE is app-owned and
 drawn by `up_next::draw_over` for every package: the caption is the one template `widgets_next_caption` (CAPTION, bold,
 `TEXT_PRIMARY`, in a 460 box, elided; `up_next.rs:290-298`, `:320-330`), the still a 16:9 `draw_card` at the primary's
@@ -588,7 +705,8 @@ every item that CAN be absent collapsed (a Previous/Next member, an item with `w
 for classic that is `disc_row()` over `disc_items(false)`, the three always-present discs, `ctrl_row_w` = 3 x 64 + 2 x 20 =
 232 (`player_hud.rs:672-683`, `:717-719`). A centred or multi-segment replace has no floor: the primary takes its own
 label's width (`classic::stand_in_w` with no floor). The Skip pill is `classic::stand_in_w` of ITS OWN label
-(`standin` in `hud_format/compile.rs`), under the same floor rule, at the same aligned edge. Logic stays app-owned: when it appears, the countdown's
+(`standin` in `hud_format/compile.rs`), under the same floor rule, at the same aligned edge; an Automatic face is the
+Up Next arrangement of two buttons (the filled Skip at that width, the Watch button its own label's beside it). Logic stays app-owned: when it appears, the countdown's
 timing and cancel rules (`up_next.rs:105-125`, production sites `src/app/run.rs:2001`, `:2026-2045`,
 `src/app/playback.rs:939`), what the buttons do.
 
@@ -627,26 +745,35 @@ subset rejects it for the contrast rule, which needs one ink at one alpha per gl
 States: (section set, slot), under a valuation of the content conditions (R1). The section set is `{}` (compact) or what `layout.sections` allows (modal: one
 section at a time; inline: any subset of the sections the package lays out); the slot is Discs, Up Next or
 Skip. Edges are app-owned: OK or a click on a `toggle_section` control; BACK (closes the latest section,
-then hides the HUD); for modal sections, a direction that leaves the section's groups (closes it); the slot
-changes involuntarily with the marker (`slot_for`, F19), and every stand-in slot returns to Discs when its
-marker ends or Watch Credits dismisses the offer.
+then hides the HUD; over a Skip or Up Next offer it first retires that segment in the metadata store's
+`skipped` set and returns the slot to Discs); for modal sections, a direction that leaves the section's groups
+(closes it); the slot changes involuntarily with the marker (`slot_for`, F19), and every stand-in slot returns
+to Discs when its marker ends or BACK dismisses it. Every Automatic skip prompt (an intro, a mid-item credits marker, and a final marker with no
+queued successor, or with Next episode set to After credits or Off) is a Watch + Skip pair laid out as
+Up Next's two buttons are (`up_next::layout_at`; Watch is item 0 and cancels, the filled Skip is item 1,
+the initial focus and the countdown's target); pressing Watch there dismisses the offer. Watch Credits in the Up Next pair cancels the countdown and leaves Next Episode available. Automatic credits retains that pair and its geometry, using five presented
+seconds on the primary button instead of the legacy ten-second clock.
 
 - R1. `open_more` is placed, at or above `MIN_CONTROL_SIZE`, in the root state (compact, Discs) under EVERY valuation
-  of the content conditions the package names (`chapters.present`, `title.is_episode`; a placed `previous` or `next`
-  names `title.is_episode`, because the app drops that pair for a non-episode); `transport.paused` counts as
+  of the content conditions the package names (`chapters.present`, actual `title.is_episode`) and independent
+  navigation-pair availability (named by a placed `previous` or `next`); `transport.paused` counts as
   holding either way, because `toggle_play`'s keys flip it (F13). The compiler enumerates the valuations (two per
-  content condition, so at most four today). The only hard requirement: a More cell with `when: "title.is_episode"`
+  content/navigation condition, so at most eight). Paint-only episode terms remain live and add no geometry axis. The only hard requirement: a More cell with `when: "title.is_episode"`
   fails, since every movie would lose More and with it Stats for nerds, the bug-report path (F16).
 - R2. For every other key-less command (D5), the compiler computes whether some state reachable from the
   root by the edges above places an enabled-capable control carrying it, under EVERY valuation in which the command is
   enabled (a valuation where its predicate fails, Previous for a movie, asks nothing); a command placed under only some
   of them folds. Each command that none places is
-  folded into More's root, after Quality and Speed and before Options (the More fold PR adds the rows, their
-  i18n keys in all eleven catalogs and a `fit_report` over More's FormTable; the section rows reuse
-  `widgets_player_chapters`/`widgets_player_info` (`player_hud.rs:1433-1434`) and the Info actions reuse
-  their button strings (`info_panel.rs:566-575`), so only Previous, Next and the track-menu row need new keys). A command that already has a
+  folded into More's root, after Quality and Speed and before Options (PR9 added the rows; the compiler keeps the
+  list, `Compiled::folds`, and a row is listed only when the app's own predicate for its command holds for the item
+  playing, so a movie has no Previous or Next row; the section rows reuse
+  `widgets_player_chapters`/`widgets_player_info` and the Info actions reuse their button strings; Next reuses
+  `widgets.next.episode` and the track-menu row `settings.audio.title`, which opens the track menu on its Subtitles
+  tab, so the one new key is `widgets.menu.previous_episode`). A command that already has a
   More row (`toggle_stats`, the Options switch) never folds. Reachability can therefore never fail except
-  by R1; lint lists the folded commands as information.
+  by R1; lint lists the folded commands as information. A section only a fold row opens is compiled like any
+  other (the compiler's walk adds the state the row reaches, `explore_with_folds`; the rules' own graph above does
+  not), so it opens, travels and closes as from a tab.
 - R3. A `toggle_section {section: s}` control implies a band with `when: panel.s` (lint error otherwise: an
   opener with nothing to open); a section band with no opener is reachable through the fold.
 - R4. Both Up Next buttons are placed in `layout.up_next`, the countdown presentation sits on or in
@@ -662,12 +789,20 @@ marker ends or Watch Credits dismisses the offer.
 
 ## Versioning and mismatch behaviour
 
-1. `format` = MAJOR.MINOR of the schema, bindings and command vocabulary. A MINOR only adds (a binding, an
-   optional key, a command, a condition). A MAJOR may remove or change. The app compiles in the range it
-   supports, for example `{1: 0..=3}`.
-2. `version` = the plugin's semver; it only orders updates of one `id`.
-3. `app.min`/`app.max` (optional) = an app-release range, an escape hatch for "this release renders me
-   wrong"; the registry index can carry it per entry.
+1. `package_format` is the container contract version. HUD-independent inventory and capacity changes
+   belong to this axis.
+2. `hud.format` is the HUD schema, bindings and command vocabulary version. Additive rendering
+   features use a minor. Incompatible semantic changes require a major.
+3. `version` is the plugin's semver and orders updates of one id.
+4. Optional `app.min` and `app.max` constrain the app release.
+
+Package format remains at 1.0. The runtime supports HUD formats 1.0 and 1.1. HUD 1.1 adds
+`playbar.end_time_width` and Classic declares 1.1. The published HUD 1.0 schema stays frozen.
+The SDK/report/catalog protocols remain at integer 1, and plugin semver is independent.
+
+`--hud-info` and the SDK manifest advertise exact `supported_formats` pairs, distinct manifest/HUD
+schema ids and per-profile `limits`. Registry selection verifies these against the actual pinned binary
+and SDK manifest. Package and HUD versions remain independent without duplicate capability flags.
 
 Decided at install and at selection, never per frame: an unsupported major, or a minor above the app's, is
 rejected ("Made for a newer PlxNative" / "Uses an older HUD format"). Strict parsing makes that mandatory: an
@@ -686,15 +821,29 @@ app sees all three at the moment it would draw, so the app is the enforcement po
 three places:
 1. `plxnative-sim --hud-lint --lang all`, locally or in a model's lint loop (LLM authoring);
 2. registry CI, through the simulator pinned to an app release, as a required check that refuses the merge;
-3. the TV, which compiles at install, at selection and when playback resolves the selection (D15), and again after a
-   language change or an app update, with its OWN `Measure` for its current language. Its result is cached per
-   (package sha256, app version, language). The TV's compile is the authority; 1 and 2 are early warnings, so an
-   unreviewed sideload is bound exactly as a registry package is.
+3. the TV, which compiles when a package becomes the resolved selection, never at install (an install only runs
+   `admit`), with its OWN `Measure` for its language. The language is fixed for a process (`run.rs`), so a changed
+   language takes effect at the next launch, whose process compiles for it. It keeps one entry, keyed by (package
+   sha256, language): the app version is fixed for a process, so an app update starts with none.
+   The TV's compile is the authority; 1 and 2 are early warnings, so an unreviewed sideload is bound exactly as a
+   registry package is. Only the FIT is the live measure: the cost (`HUD-E1401`) is priced by the one model of "The
+   ceilings (PR19)" wherever the lint runs, so its verdict is not an early warning and cannot differ from one place to
+   the next. The driver that runs this on the TV (`HudDriver`, `app/adapters/huds.rs`) calls the two passes of the lint on
+   three successive ticks, never two in one frame and never while a player is up: the fit (`lint_fit`, the TV's
+   `Measure`), the price (`lint_price`, `WholePixelMeasure`) and the load. The model's two faces are read and parsed on the
+   storage worker, in the job of the first pack read, and kept for the process (`plx_gfx::text::read_price_model`); a
+   package is never shown unpriced, so if they cannot be read it falls back like any other refusal (the log code is
+   `faces`).
 
-A package that fails on the TV does not load in that language: playback uses `builtin:classic`, one `hud: fallback`
-event-log line names the package, the language and the first finding's code, and Settings > Player HUD marks the
-package's row with the reason (a new key `settings.hud.unfit_language`, "Doesn't fit in {language}", in all eleven
-catalogs with a `fit_report`). The selection is kept, so a change back to a language it fits restores it.
+A package that fails on the TV does not load in that language: playback uses `builtin:classic`, and one `hud: fallback`
+event-log line per package, language and cause names the package, the language and the code: the first fit error,
+`HUD-E1401` from the price pass, `faces` when the price model cannot be read, a load refusal (`parse`, `states`), `utf8`,
+or `read` for a pack that could not be read. Settings > Player HUD marks the package's row with the reason for every one
+but `read` (a new key `settings.hud.unfit_language`, "Doesn't fit in {language}", in all eleven catalogs with a
+`fit_report`; a package over a ceiling does not fit that language's budget, so the one reason covers it). A pack that could
+not be read and a price model that could not be read are no verdict on the package: the next store event (a re-pick, a
+Refresh, an install) tries them again, with no second line. The selection is kept, so a change back to a language it fits
+restores it, at the next launch.
 
 The gap: an app release can lengthen a translation or add a language, so a package that passed can fail later.
 - (a) Re-lint on every app release: YES. A job in `plxnative-huds`, triggered by a `repository_dispatch` from this
@@ -725,11 +874,15 @@ The gap: an app release can lengthen a translation or add a language, so a packa
 Do the simulator and the TV measure alike? The font FILES are the same: the app bundles `appfont.ttf` and
 `appfont-bold.ttf` (Inter), `appfont-cjk.ttf` and `appfont-emoji.ttf` (`rust-modules/gfx/src/text.rs:32-35`, `:94-104`),
 opened through SDL_ttf's `TTF_OpenFont` with `TTF_HINTING_LIGHT` (`:848`, `:872`). The RASTERIZER builds are not: the
-TV links the firmware's `libSDL2_ttf` (`-lSDL2_ttf` in `LIBS_REAL`, `Makefile:401`, against the sysroot), the simulator
+TV links the firmware's `libSDL2_ttf` (`-lSDL2_ttf` in the Makefile's `LIBS_REAL`, against the sysroot), the simulator
 the host's, found through pkg-config (`rust-modules/build_support/host_link.rs:45`, `:151-159`). `ci/dependencies.json`
 pins FreeType 2.15.0 only in the `libass` group (`:38-44`; static inside libass, `Makefile:916-917`), and has no SDL_ttf
 entry (`grep -n -i '"id": "sdl' ci/dependencies.json` finds nothing). So widths may differ by hinting and advance
-rounding, by an amount UNVERIFIED until PR12 measures it; either way the TV's compile is the authority.
+rounding. PR12 measured 12,276 app-text samples across all eleven languages, nine rungs and both
+weights. The ceiling of the worst positive difference is 4–9 px per rung; the source-bound reports,
+font identities and exact table live in the registry's `calibration/`. New translation corpora carry
+that empirical margin only with matching font, renderer-library and type-scale identities; their
+profile retains the original measurement provenance. The TV's compile remains the authority.
 
 ## Captions: the band a HUD occupies
 
@@ -751,14 +904,64 @@ rounding, by an amount UNVERIFIED until PR12 measures it; either way the TV's co
   block is about 3 x 48 x 1.8 = 259 px, so the ceiling must sit at or below about 54 + 259 + 320 = 633 and
   `controls_top_y` at about 645. Classic's compact top 792 passes. Classic's card (668) and strip (684)
   would pass too, being BELOW 645; only the reference's expanded block (top near y 480 in its chapters plus
-  info state, an estimate) would fail, and under D8 the expanded states do not define the band, so no lift
-  clamp is needed in 1.0.
-- Plumbing: `text_style::HudBand { ceil_y, controls_top_y, lift }` with `HudBand::CLASSIC` equal to today's
+  info state, an estimate; the compile computes 377.8) would fail, and under D8 the expanded states do not
+  define the band, so no band clamp is needed. The rise PR17 adds has its own safe-area clamp (below).
+- Plumbing: `text_style::HudBand { ceil_y, controls_top_y, lift, rise }` (`rise` is PR17's, zero with no section) with `HudBand::CLASSIC` equal to today's
   constants; every F28 reader takes the band as an argument (`caption_geometry_for`, `hud_lift`/`overhangs`,
   `today_baseline`, the libass lift, the synth test); the player screen passes `HudGeometry::band()` down, so
   media still names nothing above it. The tie test runs for `CLASSIC` and for a non-classic band.
 - Decor may overlap captions, as classic's title does today; registry CI renders captions at the largest
   size so a reviewer sees it.
+
+### Captions clear of an open section (PR17)
+
+While any player section is open, a caption's bottom limit is `min(P, S - 12)`. P is the HUD-up limit the code
+gives the viewer's Position (`band.ceil_y - position_lift`: Low 780, Middle 620, High 460 on classic; an image
+caption has no Position, so its P is the ceiling, Low's) and S is the resting top of everything the HUD has open,
+which the compile reports as the open block's height (`HudGeometry::open_height`, `S = 1080 - height`: the top
+of the highest band of the state, the same rule the scrim's `block_top` uses). The two never add: a Position that
+already clears the section does not move. 12 is `CAPTION_INK_CLEARANCE`, the gap the band itself keeps.
+
+| state | Low | Middle | High |
+|---|---|---|---|
+| HUD up, nothing open | 780 | 620 | 460 |
+| built-in Info (S 668) | 656 | 620 | 460 |
+| built-in Chapters (S 684) | 672 | 620 | 460 |
+
+The reference package's block is its whole inline block (its transport is lifted over the section), laid out by
+its own compile, and its band is its own too (ceiling 757.2, so P is 757.2 / 597.2 / 437.2): Chapters S 542.8
+gives 530.8 / 530.8 / 437.2, Info S 572.2 gives 560.2 / 560.2 / 437.2, both S 377.8 give 365.8 at every Position.
+(The designer's estimates, 640 / 600 / 480, were for a band at 780 and a block without the lifted title.)
+
+- **The rise.** `HudBand` carries `rise: [f32; 3]`, `P - limit` per Position (Low, Middle, High), so every reader
+  takes the limit as `P - rise` and a band whose rise is zero leaves its arithmetic exactly as it was
+  (`caption_geometry_for`, `hud_lift`, `today_baseline`, the libass `lift_dys`). `rise_to_clear(S)` is
+  `max(0, P - (S - 12))` per Position. A Position that already clears the block takes no rise: Position gives way
+  first.
+- **Rise only.** `player_hud::caption_rise::CaptionRise`, a field of `HudMotion`, holds the lowest S of every state
+  visited since the first section opened, so a second section or a taller one lifts the limit, a shorter one or the
+  close of one of two holds it, and the last close returns it to P. It is aimed from the screen's tick
+  (`HudMotion::follow_captions`) with `follow`, and the presented rise reaches the readers inside the band
+  (`PlayerScreen::caption_band`): no writer into the media layer.
+- **Motion.** One critically damped spring per Position on `popover::K_APPEAR` (300), in the rise's own domain, so
+  a Middle or High caption moves from the first appear frame instead of waiting for a single spring to reach it. It
+  steps in `HudMotion::step_appear`, beside the sections' appear springs, and waits wherever they do (a section
+  held at appear 0, the frame a section was dismissed on): the first moving frame is the section's first appear
+  frame, on open and on close.
+- **Safe area.** `HudBand::clear_rise`: where `limit - caption height < 54` the limit becomes `54 + caption height`
+  and the caption overlaps the section at its own size. Bespoke text measures its anchored block, the image path the
+  overhanging group, libass the group that moves (libass's block sits `INK_TRIM` below the bespoke one, so it stops
+  3 px lower).
+- **Parts.** One delta for every part whose bottom is below the limit (dialogue, an image rectangle, a libass
+  region), parts above stay, nothing is rescaled. A libass frame is rasterised when its cue changes, never per
+  frame: the travel moves the cached textures (`AssSubtitles::draw`), and a PGS or VobSub set moves its cached
+  rectangles, so a travel frame costs the quads it already drew. An authored ASS script keeps its placement.
+- **Draw order.** While a section draws something (`HudMotion::sections_visible`: any section's appear above 0,
+  open or fading out) every caption path draws after the HUD, so the section's ground and the scrim cannot cover
+  it; on a frame it draws nothing (held at appear 0, or faded) it draws before the transport, under the scrim, as it
+  always did. A caption therefore stops being dimmed by the scrim on the first frame a section is visibly drawn and
+  is dimmed again on the first frame it draws nothing.
+- The Compact HUD, the HUD down and a frame with no section keep every number they had.
 
 ## Menus and other HUD popovers
 
@@ -798,7 +1001,9 @@ opener, through ONE shared placer.
   language; a server-length list (audio and subtitle tracks) may exceed it and scrolls. Classic's room above
   its row is 764 - 54 = 710. The track menu's cap moves from `bottom - 60` (704) to the room (710), and
   More's from `bottom * 0.86` (657) to 710: settled classic frames change only when a list is taller than
-  the old cap, which the More menu's tallest page (about 600) is not.
+  the old cap, which the More menu's tallest page (about 600) is not. A More root that lists folded rows is
+  taller than that page from the fourth row on (the root's own height is 344 px, plus 24 and 60 a row; `more_menu::need_h(folded)` is that or 600, whichever is taller), so
+  its `need_h` grows with the fold count and M2 asks the placer at every count the package can reach.
 - Motion and scrim stay app-owned and unchanged. Both menus keep `OpenStyle::Appear` (switching to `Morph`
   would be a visible change, and these panels stand over the video plane, not on glass); the container's
   appear spring (`K_APPEAR`, `popover.rs:84`) and `PanelMotion`'s resize springs are untouched; the rise now
@@ -819,8 +1024,9 @@ opener, through ONE shared placer.
   - Timing capsule: hides the whole HUD (`HudPolicy::Hidden`) and sits at the caption band, 836 (F22); a
     package never sees a frame it is up. Unchanged.
   - Info and Chapters: no longer popovers; they become sections (D6) and, as today, draw no scrim (F18).
-  - Scrub-preview card: it already takes the bar's geometry as arguments (F22), so it follows the
-    package's bar; lint requires its top to stay inside `SAFE` in every state that draws the bar.
+  - Scrub-preview card: its knob, horizontal clamp and scale pivot take the compiled track's x/y/width/height,
+    and the renderer applies the bar band's painter translation, so it follows a package's bar through inline
+    motion; lint requires its top to stay inside `SAFE` in every state that draws the bar.
   - Failure read-out and repair alert: own the frame or their group (F1, F22); unchanged.
   - Hold hint: none is wired in the player (F22).
 - Up Next and Skip with menus: a menu is an overlay, so the countdown cannot run while it is open (F19); a
@@ -846,30 +1052,43 @@ package is built at couch-legible rungs and its expanded states are taller than 
   own band in both, with that band's gap keyed on `panel.info`.
 - Absent: an audio disc, tab pills, a state glyph beside the clock, info-card buttons, badges.
 
-## Worked example: `reference.plxhud.json`
+## Worked example: `reference.plxhud`
 
 Strict JSON, so no comments; the tables after it explain every element. Asset path data is shortened to small
 valid marks (the numerals stand in as bars); a published package carries full outlines. Sizes follow the
 image's proportions rounded to tokens and are approximate.
 
+`manifest.json`
+
 ```json
 {
-  "$schema": "https://plxnative.com/hud/schema/1.0.json",
-  "format": "1.0",
+  "package_format": "1.0",
   "id": "com.plxnative.examples.reference",
   "version": "1.0.0",
   "name": "Reference",
   "author": "PlxNative",
   "license": "CC0-1.0",
-  "palette": { "gold": "#f2b535" },
-  "assets": {
-    "subs-bubble": "<svg viewBox='0 0 24 24'><path d='M3 4h18v12H10l-5 4v-4H3z'/></svg>",
-    "list": "<svg viewBox='0 0 24 24'><path d='M4 6h16v2H4zM4 11h16v2H4zM4 16h16v2H4z'/></svg>",
-    "gear": "<svg viewBox='0 0 24 24'><path d='M10 2h4l1 3 3-1 2 3-2 2v2l2 2-2 3-3-1-1 3h-4l-1-3-3 1-2-3 2-2v-2L4 7l2-3 3 1z'/></svg>",
-    "eq": "<svg viewBox='0 0 24 24'><path d='M6 14h2v6H6zM11 8h2v12h-2zM16 11h2v9h-2z'/></svg>",
-    "back10": "<svg viewBox='0 0 24 24'><path d='M12 1v2a9 9 0 1 1-9 9h2a7 7 0 1 0 7-7v3l-4-4zM9 8h1.5v8h-1.5v-6.5l-1.5 1.5v-1.5zM13.5 8h2l1.5 1.5v5l-1.5 1.5h-2l-1.5-1.5v-5zM13.5 10v4l0.5 0.5h1l0.5-0.5v-4l-0.5-0.5h-1z'/></svg>",
-    "fwd30": "<svg viewBox='0 0 24 24'><path d='M12 1v2a9 9 0 1 0 9 9h-2a7 7 0 1 1-7-7v3l4-4zM8 8h2l1 1v6l-1 1h-2l-1-1v-0.5h2.5v-2h-2v-1.5h2v-1.5h-2.5v-0.5zM13.5 8h2l1.5 1.5v5l-1.5 1.5h-2l-1.5-1.5v-5zM13.5 10v4l0.5 0.5h1l0.5-0.5v-4l-0.5-0.5h-1z'/></svg>"
+  "hud": {
+    "format": "1.0",
+    "entry": "hud.json"
   },
+  "resources": {
+    "subs-bubble": "assets/subs-bubble.svg",
+    "list": "assets/list.svg",
+    "gear": "assets/gear.svg",
+    "eq": "assets/eq.svg",
+    "back10": "assets/back10.svg",
+    "fwd30": "assets/fwd30.svg"
+  }
+}
+```
+
+`hud.json`
+
+```json
+{
+  "$schema": "https://plxnative.com/hud/schema/hud/1.0.json",
+  "palette": { "gold": "#f2b535" },
   "layout": {
     "anchor": "bottom",
     "inset": "MD",
@@ -887,7 +1106,7 @@ image's proportions rounded to tokens and are approximate.
       { "id": "bar", "gap_before": "SM", "cells": [
         { "align": "start", "playbar": { "w": "fill", "fill": "gold", "track": "RAIL_TRACK", "thickness": 6,
           "knob": "always", "clocks": "ends", "clock_size": "CAPTION", "mark": "busy_only" } }
-      ] },
+      ], "chrome": "steady" },
       { "id": "row", "gap_before": "XS", "z": 1, "cells": [
         { "align": "center", "segment": { "id": "center", "gap": "LG", "items": [
           { "id": "subs", "command": "open_tracks", "tab": "subtitles", "widget": "disc", "size": 52,
@@ -970,7 +1189,7 @@ time hug (app text, D10); the chapter name is server text and may elide on unfoc
 focused one (D11). Estimated compact block height about 210 px, so its top lands near y 790, below the
 caption bound's estimate (645); the chapters plus info block is about 520 px with its top near 480 (all
 estimates at ladder line heights, UNVERIFIED; the golden `reference_passes_every_invariant` replaces them
-with computed values). The end-aligned `spacer` of 150 reproduces the image's gap after the facts (the run ends near
+with computed values; PR17's compile reports the chapters plus info block's top as 377.8). The end-aligned `spacer` of 150 reproduces the image's gap after the facts (the run ends near
 1422 / 0.871 = 1633 against the content edge 1784; an estimate).
 
 ### Image element -> format feature
@@ -986,7 +1205,7 @@ with computed values). The end-aligned `spacer` of 150 reproduces the image's ga
 | 7-8 | "5:27" left, "-52:33" right | `playbar.clocks: ends`; `fmt::clock`, minus from `fmt_time` (F27) | `draw_clock` |
 | 9 | Speech bubble | `open_tracks {tab: subtitles}`, `rest: bare`; the menu reaches Audio (F15) | `TransportButton` |
 | 10 | Arrow "10" | `seek {by: -10}`, static face | `TransportButton`; the extracted jump |
-| 11 | Previous | `previous`, `{default, restart}` faces | `TransportButton` |
+| 11 | Previous | `previous`, `{default, restart}` faces (`restart` is accepted and never selected) | `TransportButton` |
 | 12 | Large white disc | `toggle_play`, size 64, `rest: solid`, `focus: ring`, `{playing, paused}` | `TransportButton`; the extracted toggle |
 | 13 | Next | `next` | `TransportButton` |
 | 14 | Arrow "30" | `seek {by: 30}`, static face | `TransportButton` |
@@ -1013,7 +1232,7 @@ spinner (`mark: busy_only`), a disabled Previous (app-owned), the failure read-o
 the track menu (from the bubble) and the More menu (from the gear, opening to the Start side when the
 expanded block leaves no vertical room). Not reproduced: the mock's sub-ladder type sizes (deliberate); its
 "56 min" and "00:00" spellings (the app's one format, F27); an animated equalizer (static in 1.0, motion is
-app-owned); a top placement (1.1, D13).
+app-owned); a top placement (a later minor, D13).
 
 ### Classic, element by element
 
@@ -1022,10 +1241,10 @@ matrix) is the proof. `ui/src/CLAUDE.md:448`, idiom 3 ("The default player HUD g
 binds `builtin:classic`, which keeps it; a package's transport row is the owner's explicit ask (the reference image), and
 a package is never the default.
 
-Classic's compact state, tabs, scrim and Up Next, as the `layout` of `classic.plxhud.json` (every number is a constant
+Classic's compact state, tabs, scrim and Up Next, as the `layout` of `classic.plxhud` (every number is a constant
 cited in the table below; faces are omitted, so each control draws its command's classic glyph; the file in the repo
-(`appkit/src/hud_format/fixtures/classic.plxhud.json`) already has the two section bands of the table and the tabs
-band's keyed `gap_before` (its chapters value is a placeholder, below), and PR6's `--hud-export builtin:classic` prints the
+(`appkit/src/hud_format/fixtures/classic.plxhud`) already has the two section bands of the table and the tabs
+band's keyed `gap_before` (its chapters value takes `item.start`'s one-pixel leading, below), and the command `--hud-export builtin:classic --out classic.plxhud` writes the
 whole file):
 
 ```json
@@ -1050,7 +1269,7 @@ whole file):
       ] } }
     ] },
     { "id": "bar", "when": "!sections", "chrome": "steady", "gap_before": 26, "cells": [
-      { "align": "start", "playbar": { "w": "fill", "fill": "TEXT_PRIMARY", "track": "RAIL_TRACK", "thickness": 8, "clock_size": "CAPTION" } }
+      { "align": "start", "playbar": { "w": "fill", "fill": "TEXT_PRIMARY", "track": "RAIL_TRACK", "thickness": 8, "clock_size": "CAPTION", "end_time_width": 320 } }
     ] },
     { "id": "tabs", "gap_before": 7, "cells": [
       { "align": "start", "segment": { "id": "tabs", "gap": "SM", "items": [
@@ -1081,21 +1300,21 @@ at 768 and the title at 802.
 | Row | five 64 discs at `CTRL_Y` 792, ending at `CTRL_RIGHT` = `SAFE`'s right (`:476-491`) | end-aligned segment, `x_inset: 0` |
 | Scrim | fixed `SCRIM_H` 470 in every state, before `if transport` (`:941`, `:1678-1686`, `:2074`) | `scrim {cover: fixed, height: 470}` |
 | Chrome fade | title, row and tabs on `pc = p.alpha(chrome_a)`; bar, clocks and preview on `p` (`:2075-2081`, `:2146-2160`) | bands `top` and `tabs` default `fades`; `bar` `steady` |
-| Playbar | `SB_Y` 882, 8 tall (`:474-475`); primary fill, tick knob, clocks follow the head, state glyph (F37) | `playbar` with the four keys the table requires (`fill` `TEXT_PRIMARY`, `track` `RAIL_TRACK`, `thickness` 8, `clock_size` `CAPTION`, `draw_playbar`) and the rest at its defaults, which are classic's |
+| Playbar | `SB_Y` 882, 8 tall (`:474-475`); primary fill, tick knob, clocks follow the head, state glyph (F37) | `playbar` with the four keys the table requires (`fill` `TEXT_PRIMARY`, `track` `RAIL_TRACK`, `thickness` 8, `clock_size` `CAPTION`, `draw_playbar`) and `end_time_width: 320`, with the rest at their defaults |
 | Grab band | `scrub_hit_rect` = `(SB_X, SCR_H - 270, sb_w, 160)` (`:1405-1407`) | `playbar.grab` defaults 72 / 80 |
 | Tabs | Info, then Chapters only with chapters (`tab_labels`, `:1430-1435`); `SM` apart from `SB_X` (`:1457-1459`); selected while open (`hud_tab_state`, `:1587-1590`); drawn in every state, outside `if transport` (`:2160`); `BTN_S` tall at `tab_y()` 949 (`:1440-1442`, `:2174-2176`) | band `tabs` with no `when`, `gap_before: 7` (`tab_y()` 949 less the bar cell's foot, 882 + 60: the cell holds the clocks' line); `toggle_section` pills of `size: 64`, Chapters `when: chapters.present`; the selected-face rule |
 | Up Next | the app-drawn column (`up_next.rs:194-200`, `:226-266`, `:290-330`), the primary floored at `ctrl_row_w` (`player_hud.rs:717-719`) | `up_next {replaces: [row], band: top, align: end, still, caption, countdown: fill_sweep}`; inside app-owned |
 | Skip | `ctrl_slot` of its own label (`skip_pill.rs:75-77`) | the Skip rule (Package format) |
 | Sections | modal; title, bar and row hidden while open (F2) | `sections: modal`; `when: "!sections"` on `top` and `bar` |
-| Chapters strip | 288 x 162 at `CH_TOP` 684, gap 24, radius 10, ring 2.5; name 26 below the card, time 34 below the name, both at the card's left (`chapters_panel.rs:27-40`); cards past `SAFE` culled at the screen edge (`:140-147`); an empty name draws "Chapter N" (`:176-179`) | band `chapters`, `when: panel.chapters`: `strip {card_w: 288, card_h: 162, gap: 24, radius: 10, focus: ring, label_align: leading, below_gap: 26, below: [item.title LABEL bold leading 34, item.start CAPTION]}`; the tabs band's `gap_before` keyed on `panel.chapters` so the card top stays 684 (the fixture's value, 43 = 949 - 684 - (162 + 26 + 34), takes the `item.start` line as zero-height as `chapters_panel::label_ys` does; a one-line text's box is its rung's line height, so PR8 recomputes it from the compiled strip box and the fixture's number is a placeholder until then); scroll and marquee per D11 |
+| Chapters strip | 288 x 162 at `CH_TOP` 684, gap 24, radius 10, ring 2.5; name 26 below the card, time 34 below the name, both at the card's left; cards past `SAFE` culled at the screen edge; an empty name draws "Chapter N" | band `chapters`, `when: panel.chapters`: `strip {card_w: 288, card_h: 162, gap: 24, radius: 10, focus: ring, label_align: leading, below_gap: 26, below: [item.title LABEL bold leading 34, item.start CAPTION]}`; the tabs band's `gap_before` keyed on `panel.chapters` so the card top stays 684 (the fixture's value, 42 = 949 - 684 - (162 + 26 + 34 + 1): `item.start` carries `leading: 1`, the smallest leading, as the stand-in for `chapters_panel::label_ys`'s zero-height origin, because a one-line text's box is its measurer's line height and no gap lands the top on 684 for the fixture, the shipped and the television's measure at once); scroll and marquee per D11 |
 | Info card | ground x 80, w 1760, h 236, top `SCR_H - 176 - 236` = 668, pad 28 (`info_panel.rs:581-588`); still radius 16 (`:216`); text 34 from the still and from the buttons (`:252-255`); title to synopsis 6, tags `before(12)` (`:436-446`); synopsis `leading(29)` (`:386-389`); buttons a column 70 tall, 16 apart, centred, width max(352, widest of all three labels) (`:594-608`), right edge 1812 inside `SAFE`'s 1824 | band `info`, `when: panel.info`: `rect {bleed: 16, pad: 28, h: 236, gap: 34, ink: PANEL_TOP, radius: 28}` holding `image info.still` 320 x 180 radius 16; a `vstack {gap: 6, w: fill, valign: center}` of the title (`max_lines: 1`), the synopsis (`leading: 29`, `max_lines: 2`) and `facts` with `gap_before: 12` (`order: [genres, year, duration]`, `genres_max: 2`, `bold: true`, `ink: TEXT_PRIMARY`, `playback_fact: true`, `badges: [content_rating, audio_format, cc, sdh, ad]`); `actions {axis: column, gap: 16, item_h: 70, min_w: 352, items: [from_beginning, go_to_detail]}`, `align: end`, `valign: center`; the tabs band's `gap_before` 45 under `panel.info` (949 - 904) |
-| Captions | ceiling 780 whenever the HUD is up (F28) | `band: "controls"`, interactive rects only: 792 - 12 in every slot |
+| Captions | ceiling 780 whenever the HUD is up and no section is open (F28); with one open, the limit is `min(P, S - 12)` (section "Captions clear of an open section") | `band: "controls"`, interactive rects only: 792 - 12 in every slot |
 
 ## Invariants
 
 The loader and compiler enforce these for EVERY source (built-in, registry, sideload), per state, per slot
-and per shipped language (measured widths change with the language: the TV compiles for its language and
-recompiles on a change; registry CI lints all eleven):
+and per shipped language (measured widths change with the language: the TV compiles for its language, which is fixed for a process, so a
+changed language is compiled for at the next launch; registry CI lints all eleven):
 - I1. App-owned surfaces cannot be replaced or covered: the failure read-out (never red), the repair alert,
   decision prompts, caption drawing, Up Next's and the sections' logic, the Skip pill, the scrub-preview
   still, the Tracks, More and Timing overlays. `readout_owns_frame` keeps deciding whether the HUD draws.
@@ -1130,19 +1349,149 @@ recompiles on a change; registry CI lints all eleven):
 A HUD's element count is an authoring budget, not content a user reaches, so the bounds are derived. The
 compiler computes a cost per STATE (draw ops, glyph runs, texture bytes, and BLENDED PIXEL AREA, the summed area of
 every translucent fill the state draws, scrims and grounds included, which is the fill the Mali frame-drop work measures;
-the strip counted by the cards a band
-can show, its width over the card pitch plus one, never by chapter count). The ceiling is per state class,
-each calibrated on the TV with the `profile-tv` tools (`ARM_PROFILE=release`, an `fps_floor` scene, zero late
-frames, Mali HWCNT per frame):
-- compact: classic's compact HUD, and the reference's;
-- one section open: classic's chapters and info states;
-- two sections open: classic has none, so the reference's chapters plus info state calibrates it, in the
-  sections PR. If that state does not run clean, its visible card count is cut until it does and that is the
-  ceiling; no ceiling ever admits a cost no measured state reached.
+the strip counted by the most cards its Shelf paints at rest, `card_row::most_painted_at_rest`, never by chapter
+count). The ceiling is per state class, each set from states run on the TV with the `profile-tv` tools
+(`ARM_PROFILE=release`, an `fps_floor` scene, Mali HWCNT per frame, and a kernel trace of the frame pacing), and
+each term of a class from the state of the package that reaches it. **A state passes when no frame is late on the
+app's side**, read from a kernel trace (`tools/tv-sched-trace.sh`, `tools/analyze-sched-trace.py --latch`), not when
+the set shows zero late frames: every state on this set has bursts of 24-35 ms frames about every 11 s, and in the seven traced states the kernel traces class those as the
+compositor's (the app's GPU job done 3-8 ms before the aim, the buffer taken one to three ticks
+late; no CPU-late or GPU-late frame in seven windows, on-time margin (GPU done minus aim) p99 -4.0 to -9.8 ms, "The ceilings (PR19)" has them).
+What makes the compositor late is not determined, and it is not specific to a HUD state.
+- compact: the reference's compact episode sets draw ops; classic's Up Next sets glyph runs, texture bytes and
+  blended px;
+- one section open: the reference's Chapters sets draw ops and glyph runs, classic's Chapters sets texture bytes and
+  classic's Info sets blended px;
+- two sections open: classic has none, so the reference's Chapters plus Info state sets all four terms.
+No ceiling ever admits a cost no such state reached.
+**A transition frame costs more than any state.** While the page spring or a section's moves, the renderer draws
+two states' worth of ops: the compact bands fading out beside the open state's (or the reverse), and the leaving
+section over the logical state. No ceiling prices that, because the ceilings are measured per STATE and a transition
+is not one; it is not a measured cost either. The television has not measured these frames yet; they are measured
+there, not read from a state's numbers, and no ceiling moves for them.
 A package's state cost must be at or under its class's ceiling in every term; the blended-area term, calibrated with
 HWCNT like the others, is what bounds a tall scrim or a screen-wide ground, each only a few draw ops. SVG bytes and path count per asset bound the C
 parser's input; package bytes follow from both. Every new `MAX_*` gets its `ci/list-caps.ini` line with the
 derivation.
+
+### The ceilings (PR19)
+
+**The price is one model on every side.** A cost is the compiler's accounting of a state laid out with the whole-pixel
+advances of `appfont.ttf` and `appfont-bold.ttf` and a line height of 1.21 x the size
+(`plx_base::fontcov::advances::WholePixelMeasure`, a pure value over two `Face`s; in the host tests `ShippedMeasure`,
+the same numbers read from `pkg/`). The text FIT keeps the live measure of the set that lints (the television's SDL_ttf,
+the simulator's own), but nothing that is priced does, so the same package bytes cost the same, and get the same
+`HUD-E1401` verdict wherever the lint runs, whatever each firmware's SDL_ttf does with
+hinting. A ceiling priced by a per-firmware measure would refuse, on a set that hints differently, a package that sits
+exactly at it. The lint is two passes for this reason (`lint::lint_fit`, every check but the cost, on the live measure;
+`lint::lint_price`, `HUD-E1401` and the cost lines alone, on the model; `lint_report_priced` joins them), and there is no
+entry point that prices with the fit measure. **The model is not the drawn frame**: it prices text with the whole-pixel advances and a line height of 1.21 x size, and no drawn frame has been measured
+against it, so a ceiling is a number of the model's for the states the television ran. The fallback faces are neither read nor priced.
+
+**The ceilings.** A class's ceiling in each term is the MAXIMUM of that term, in the model, over the states of that
+class (`ARM_PROFILE=release`, 500 or more frames of Mali HWCNT each, `dropped=0` on the pacing boot, no frame late on
+the app's side in the traces below), not rounded and with no headroom. Each class stands alone: two sections is not capped
+by one section's numbers. The constants are `MAX_<CLASS>_<TERM>` in `appkit/src/hud_format/lint_cost.rs`, each naming
+the state and language it came from, and
+`lint_cost::the_ceilings_are_the_maximum_over_every_state_of_classic_and_the_reference_in_every_language` recomputes
+all twelve from `classic.plxhud` and `reference.plxhud` over all eleven languages, every state and slot (330
+rows) and asserts each is attained by the pair it names, so a layout change that moves one fails until someone
+re-measures.
+
+**A strip is priced by what its Shelf paints at rest.** `emit_strip` prices the chapters strip's cards with
+`card_row::most_painted_at_rest`, built from the same `RowStyle` and cull margin the Shelf is: the most cards the row
+paints at any resting scroll (scroll 0, the two positions `scroll_into_view` rests at moving right and moving left, and
+the end), which no chapter count changes. That is **ten** cards on the reference and **seven** on classic; the row paints
+a partial card on the left as well once it has scrolled, which the strip's width over its card pitch plus one (8 and 6) did
+not count. `DrawOp::Strip.visible` feeds the cost and nothing else (drawing reads the strip's geometry), and the HUD's
+Shelf has no glide, so a pointer glide is outside "at rest". The television ran the strips twice. First with ten
+chapters, each with a thumbnail, at scroll 0, where the Shelf paints nine (reference) and six (classic): GPU_ACTIVE
+5.09, 5.10 and 4.87 (pairs 4, 5 and 7), which stand only as "at scroll 0". Then with 30 chapters, each with its own
+thumbnail, walked into a rest past the first screen, where the Shelf paints the priced ten and seven, on the Reference
+with the gear (#1199), the same set and release profile: 5.15, 5.18 and 5.17. The table carries the second runs, the ones
+at the priced card count (`lint_cost::each_pair_costs_what_the_doc_table_says_and_its_gpu_figure_was_run_at_the_priced_card_count`
+holds each GPU figure to the card count its cost is priced at).
+
+**A measured state is (package, state, language).** The tab and button plates follow their labels' widths, so
+`blended_px` moves with the language; Up Next's still is as wide as the Next pill, so `texture_bytes` does too. Seven
+pairs attain the twelve maxima, and no six rows do (`lint_cost::seven_pairs_attain_the_twelve_maxima_and_no_six_rows_do`
+searches all 330). The dev TV ran each state on 2026-11-01 (`ARM_PROFILE=release`, debug flavour, `--guest --mock`, one
+boot for pacing and one for HWCNT, because HWCNT serializes the GPU) on an item that is an episode with chapters:
+every pair held `dropped=0` on the pacing boot (60-61 fps; the strip states of pairs 4 and 7 read one second in about 11
+at 57-59, the bursts below). PR8's strip runs had no chapter thumbnails and drew blank cards, so their GPU figures (5.23,
+4.72, 4.92) are replaced by pairs 5, 4 and 7, at the scrolled rest that paints the priced card count.
+
+| pair | class | package, state, slot, language | GPU_ACTIVE (M cycles a frame) | draw ops | glyph runs | texture bytes | blended px |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | compact | reference, an episode, Discs, en | 3.72 | **13** | 4 | 102912 | 838253 |
+| 2 | compact | classic, an episode, Up Next, nl | 5.44 | 10 | **9** | **256120** | 978752 |
+| 3 | compact | classic, an episode, Up Next, pl | 5.50 | 10 | 9 | 215064 | **985088** |
+| 4 | one section | reference Chapters, an episode, Discs, en (ten strip cards, walked to a scrolled rest) | 5.15 | **55** | **25** | 963712 | 1274323 |
+| 5 | one section | classic Chapters, an episode, Discs, en (seven strip cards, walked to a scrolled rest) | 5.18 | 25 | 16 | **1306368** | 919296 |
+| 6 | one section | classic Info, an episode, Discs, be | 7.02 | 10 | 14 | 230400 | **1395492** |
+| 7 | two sections | reference Chapters and Info, an episode, Discs, en (ten strip cards, walked to a scrolled rest) | 5.17 | **62** | **32** | **970944** | **1592851** |
+
+The bold figure is a class's ceiling in that term and the pair it came from (the count of draw ops and glyph runs
+does not move with the language: every language ties). Classic's Chapters has no discs while a section is open (its
+transport bands are `when: "!sections"`), so its texture bytes are the seven cards alone. PR8's other runs stand, in
+English, and are under every ceiling (none draws a strip): classic's film with chapters (4.33; 9, 6, 49152, 945408),
+classic's episode with no chapters (4.17; 10, 5, 81920, 942912), the reference's film (3.73; 11, 4, 81280, 838253) and
+classic's Info on a film (6.84; 10, 14, 230400, 1383936). Pair 6 is the heaviest state measured on the television. The class is
+the number of open sections; the slot (Discs, Up Next, Skip) never changes it. Not every one of the 330 rows was run: a
+row is admitted because it costs no more in each term than the states that were. The terms are the compiler's
+accounting, not the GPU's, so a package under every term can still read more GPU_ACTIVE than a measured state; PR12
+measures that.
+
+**The late frames, attributed.** Every state on this set has bursts of frames at 24-35 ms about every 11 s (`worstframe`,
+`FRAMEDROP total=`), with `dropped=0` and one second at 57-59 fps, so "zero late frames" is not a criterion the set can
+meet. The pass criterion is that no frame is late on the app's side, and it is read from a kernel trace. Seven traces,
+one per pair, on 2026-11-01. The first three (`tools/tv-sched-trace.sh`, `tools/analyze-sched-trace.py --latch --wait-min 8`),
+each 7-8 s of the set with HWCNT off, are the strip states (pairs 5, 4 and 7):
+
+| state | frame pairs | compositor, on time | compositor, late | CPU-late or GPU-late | on-time margin p99, ms | a burst in the window |
+| --- | --- | --- | --- | --- | --- | --- |
+| classic, seven cards | 461 | 456 | +1 x1, +2 x3 | none (one `edge` frame, +1 tick, draw run queue 7.81 ms) | -5.91 | yes: 24.4-28.6 ms waits |
+| reference, ten cards, one section | 269 | 265 | +1 x1, +2 x3 | none | -4.06 | yes: seq 7230-7237 |
+| reference, ten cards, two sections | 309 | 307 | +1 x2 | none | -4.01 | no |
+
+Both bursts caught are compositor class: the app's GPU job finished 3-8 ms before the aim and the buffer was taken one
+to three ticks late. No late frame in any window was CPU-late or GPU-late; the one `edge` frame missed a tick with 7.81 ms on the run
+queue, on a set the trace itself loads.
+
+The other four pairs were traced the same way (7.0 s each, the same tools and flags). Reference, compact, English, paused:
+216 frames classed compositor, one late by 2 ticks, on-time margin p99 -9.79 ms. Classic, Info, Belarusian, paused: 237
+classed compositor and one `edge`, late by 1, 2 and 3 ticks once each, p99 -4.68 ms. Classic, Up Next, Dutch: 227
+classed compositor, one late by 2 ticks, p99 -4.75 ms over the window (-5.05 over its first 5.0 s). Classic, Up Next, Polish:
+309 classed compositor, late by 2 and 3 ticks once each, p99 -5.73 ms. No CPU-late or GPU-late frame in any of the four, and
+every frame a tick or more late is compositor class (the app's GPU job done 5.7-7.9 ms before the aim where a GPU time was
+read). One frame's GPU finished 0.57 ms past the aim (classic Info in `be`), classed `edge`, and it still made its tick.
+Up Next in `nl` was traced for its first 5.0 s of countdown; the rest of that window is the change to the next episode, a
+different state, with a 52.4 ms frame there that is not attributed. What makes the compositor late every 11 s is not
+determined. It is not specific to a HUD state.
+
+**The verdict is `HUD-E1401` (`cost-ceiling`).** The lint walks every state of the state graph, under every slot and in
+every language, and a state whose cost (a Skip state at the larger of its two pill layouts) is above its class's ceiling in
+any term is one error at `/layout`: the class, each term over as `value > ceiling`, and the three ops that weigh most, each
+by the pointer of the node that drew it (`CompiledState::top_contributors`, `CompiledState::origin`). It runs in the lint
+(`plxnative-sim --hud-lint`, both passes) and on the television, in PR10's driver: the television loads
+`builtin:classic` through `load_classic`, which never lints, and a selected package is linted by the driver, which
+calls both passes (`lint_fit` with the live measure, `lint_price` with `WholePixelMeasure`), one tick each, before the load.
+So the verdict never rejects a package in a frame, and the builtin classic is safe because it is never linted, as well as
+because it passes. The ceilings are not
+raised and no state is exempt; because they carry no headroom, a package that adds a draw op, a glyph run or a pixel to the
+heaviest state of its class is over until it is run on the television and its figures set the ceiling. The builtin classic
+and the reference pass every state in every language.
+
+**The simulator prices with the same model.** `plxnative-sim` measures text fit with the host's SDL_ttf, which sums
+fractional advances, where the television's sums whole-pixel ones. Priced by the simulator's own measure the classic's
+Up Next and Info states and every two-section state would read over a ceiling the television accepts, in 4 of the 12 terms
+(`blended_px` by 320 to 6605 px in three classes, `texture_bytes` by 2876 in the compact class; `draw_ops` and
+`glyph_runs` are the same under both). So `--hud-lint` and the television's driver run the price pass with
+`WholePixelMeasure`, built by `plx_gfx::text::read_price_model` from the bytes of the two files
+`plx_gfx::text::app_font_path` returns, `appfont.ttf` and `appfont-bold.ttf` (`plx_base::fontcov::advances::Face`), and
+`HUD-E1401` and the cost lines are that compile's: every side prints one number. Text fit (`HUD-E0601` and the geometry) keeps SDL_ttf's measure, and a width there can still be a few pixels off
+the television's. `plxnative-sim --hud-lint` prints every state's cost beside its class's ceiling, as information lines
+(text) and a `costs` array (JSON), and exits 1 on `HUD-E1401` like any other error.
 
 ## Storage per install mode
 
@@ -1155,20 +1504,61 @@ New `paths::hud_candidates()` on F39's pattern, keyed by `app_id()`:
    when only it took the write. `in_app_dir` is not a candidate (not writable by the jailed uid, F39).
 
 The first candidate that accepts a write is used; all are read when listing; the flavours never share (D14).
-Layout: `packs/<sha256>.plxhud.json` (content-addressed, so an update is a new file and a switch is atomic),
-`installed.json` (id -> sha, source, installed-at), `index-cache.json` (plus ETag), `drop/` (the sideload
-drop folder, scanned when HUD settings open). UNVERIFIED: that a rooted set runs the app under one of the two
-jails by prefix (F39's table does not say); if so, the same order works.
+Layout: `packs/<sha256>.plxhud` (content-addressed, so an update is a new file and a switch is atomic),
+`installed.json` (id -> sha, source, installed-at, and for a package fetched from a development source the address it came from), `index-cache.json` (the signed index it was verified from, plus ETag), `drop/` (the sideload
+drop folder, scanned when HUD settings open).
+
+The current installed index requires integer v1 and closed records containing the complete archive SHA,
+source, install timestamp, package_format and hud_format, plus an optional `from` (PR15: the `http://` address of a
+development source, written only for an address install from one). Both format fields are 1.0 in this baseline.
+A `from` that is not a development address, or that sits on a record of another source, is dropped on read (the
+package stays listed and the index writable); an older build, which does not know the field, reads an index that
+holds one as read-only, which anyone who installed from a private-LAN `http://` address (an author running `tools/hud-dev`, most often) can reach. Duplicate fields or ids, unknown fields, malformed identities and unsupported headers make the entire
+index read-only. Installation uses another writable candidate. Removal reports an incomplete result
+when any unreadable candidate might retain a copy. Index failures never trigger deletion of that
+candidate's files.
+
+Measured on the television (PR10, 2026-11-01), for the DEBUG install on a ROOTED set only (webOS 4.10.2, the app
+jailed as uid 6085, gid 5000): the order behaved as written, except that candidate 2 is never taken there.
+- (1) `/media/developer/{id}-huds`: the app creates it itself when it is absent (`755`, owned by the app's uid), and a
+  package installs into it (`source: drop`). A root-owned `<dev>/drop/` is scanned.
+- (2) `/media/internal/.{id}-huds`: never taken. `/media/internal` is mounted `ro,nosuid` in the app's jail
+  (`/proc/PID/mountinfo`), though it is `0777` on the host.
+- (3) `/media/developer/temp/{id}-huds`: taken when (1) is unwritable (a root-owned `755` folder); created `0700`, owned by
+  the app's uid, with `packs/` `0700`. A folder a stranger owns (root) is refused, and the install fell through to the next candidate.
+- (4) `/tmp/{id}/huds`: taken when all the others are out; `0700`, owned by the app's uid. The row reads "Unreviewed ·
+  Installed until restart", and a drop placed in this volatile root is scanned too.
+
+STILL UNVERIFIED: a real Developer Mode set, where ssh is `prisoner` and not root (which candidate the app takes there,
+and what a `prisoner` can copy into `drop/`), and the Homebrew Channel jail. Note for PR11: a root the app created is `755`
+and owned by the app's uid, so whether a Dev Mode `prisoner` can then write its `drop/` is unmeasured.
 
 ## Sideload: getting a file onto the TV
 
-- (a) CHOSEN, every install mode: Settings > Player HUD > "Install from address", through the existing text
-  input (F40). It accepts `gh:owner/repo[@tag]` (that repo's release asset `hud.plxhud.json`, 15-25 typed
-  characters) or any `https://` URL, and `http://` only for RFC1918 hosts, labelled a dev source. The only
-  redirect door has no body bound (F40), so the address PR adds a bounded public fetch beside
-  `https_get_public`: the same headerless, redirect-following request with `Some(max_body)` through
-  `request`'s existing argument; no new curl option, but a curl-path change, so `fw-compat-reviewer`.
-  UNVERIFIED: whether the TV's CA set accepts `objects.githubusercontent.com`, where release redirects land.
+- (a) CHOSEN, every install mode, SHIPPED in PR11: Settings > Player HUD > "Install from address", through the
+  television keyboard the Search page uses (F40: `Delivery::Keyboard`, then the OS's text edits into a `TextBuffer`;
+  the settings surface re-addresses an inner page's keyboard delivery to its own instance). It accepts
+  `gh:owner/repo[@tag]` (that repo's release asset `hud.plxhud`, 15-25 typed characters) or any `https://` URL
+  with no userinfo, and `http://` only for a literal RFC1918 IPv4 host, shown as a development source in the
+  prompt. One pure parser (`hudpacks::address::parse`) gives a typed error per refusal; owner, repo and tag are held
+  to GitHub's own character sets and nothing is percent-decoded, so nothing walks out of the path.
+  The store (`HudEvent::Fetch`, idle only) asks the runner for `HudEffect::Fetch`; the runner performs it on its own
+  `task::spawn_small` network thread through `net::https_get_public_bounded(url, max_body)` (the headerless,
+  redirect-following door with `Some(max_body)` through `request`'s existing argument, `max_body` the package limit;
+  no new curl option, but a curl-path change, so `fw-compat-reviewer`), never on the storage worker, which a slow
+  request would hold behind `Refresh` and the pack reads. The answer (`HudEvent::Fetched`) goes through the same
+  `Validate` and `admit` a drop file does; a loadable package is OFFERED, not written: the page asks the drop file's
+  two-answer prompt (name, version, where it came from, "Unreviewed", Cancel focused) and only `InstallOffer` (the
+  sha the viewer saw) writes it, with `Source::Address`; `DeclineOffer`, or a `Refresh` that ends the offer, leaves
+  nothing on disk. A request while one is in flight is refused; a `Refresh` ends a fetch or an offer with the notice
+  an install gets, so leaving the page drops the offer rather than holding it for the return. Refusals are specific
+  (nothing at that address, too large, could not connect, the TV's certificate check failed, not a HUD package, and
+  every `admit` refusal) and a failure logs one `hud: fetch failed host=... code=...` line, never the query.
+  Redirects: an `https://` start allows only `https://` redirects, so a redirect never leaves https for http; a
+  plain `http://` start (the LAN dev source) allows `http://` and `https://` redirects to any host for up to
+  `PUBLIC_MAX_REDIRECTS = 5` hops, so a LAN URL can be sent off the LAN, upgraded to https but never the other way.
+  UNVERIFIED: whether the TV's CA set accepts `objects.githubusercontent.com`, where release redirects land; the
+  "certificate check failed" refusal and its log line (`curl60/x509-<n>`) are what a coordinator reads to measure it.
 - (b) CHOSEN, Dev Mode and rooted: copy the file into `<root>/drop/` over ssh; it is validated and listed when
   HUD settings open, and installed only when the user confirms it on the TV (`InstallDrop`, which re-reads the
   file and refuses it if it changed since the list). No network.
@@ -1187,7 +1577,7 @@ it takes an explicit confirmation on the TV.
 "A GitHub repo like Homebrew" is right for SUBMISSION and wrong for DELIVERY; Homebrew itself moved its
 clients from cloning `homebrew-core` to a JSON API generated from the repo (Homebrew 4.0, 2023; UNVERIFIED in
 this session, no network).
-- Source of truth: a separate public repo, `plxnative-huds`, one directory per HUD (`huds/<id>/hud.plxhud.json`
+- Source of truth: a separate public repo, `plxnative-huds`, one directory per HUD (`huds/<id>/manifest.json` plus its HUD and resource files
   plus a README); a PR is the submission and the author's GitHub identity is the identity. Separate from the
   app repo so contributor PRs never touch app `main` (squash-only, AGENTS.md).
 - CI on each PR: (1) `plxnative-sim --hud-lint`, the app's own validator in the simulator artifact pinned to
@@ -1198,19 +1588,26 @@ this session, no network).
   each shipped language, captions at the largest size and highest position with the HUD up, bright and dark
   mock frames; posted on the PR; (3) a diff against the previous version's previews.
 - Re-lint on every app release, with `unfit`, `app.max` and an issue for the author (Text fit, (a)).
-- Publish on merge: a static `index.json` (`id`, `version`, `format`, `app` range, `sha256`, `bytes`, preview
-  URLs, author, license, `unfit` per Text fit), packages at `p/<sha256>.plxhud.json`, a `revoked` list of hashes with reasons, and
-  `index.json.sig` (PR14). Hosted on that repo's Pages under a plxnative.com subdomain (UNVERIFIED: DNS), or
-  under this repo's `site/` if the owner prefers one Pages site.
-- TV side: one conditional GET of the index (ETag) that does NOT follow redirects, because a
+- Publish on merge: a static `index.json` (`id`, `version`, `package_format`, `hud_format`, `app` range, `sha256`, `bytes`, preview
+  URLs, author, license, `unfit` per Text fit), packages at `p/<sha256>.plxhud`, a `revoked` list of hashes with reasons, a
+  `serial`, and `index.signed`, the same index signed (PR14, "Trust and safety"). Hosted on that repo's Pages, on the
+  custom domain `huds.plxnative.com` (the app's `catalog::ORIGIN`; the registry's `--base-url` is the same value).
+  On 2026-11-05 the TV's own libcurl and trust store fetched `index.signed` and a package from it with
+  `ssl_verify_result=0`. The chain is Let's Encrypt YR2, then Root YR cross-signed by ISRG Root X1.
+- TV side: one conditional GET of `index.signed` (ETag) that does NOT follow redirects, because a
   redirect-following request may carry no headers (F40); the URL is pinned to the host that serves it, and a
   3xx is an error. It refreshes only when HUD settings open, at most once per 24 h, never at boot or during
   playback, with backoff. The 24 h rule lives in the HudStore machine, which reads no clock (F31): the runner
-  hands `now` in on the event that opens HUD settings (PR13 adds the field to `Refresh`). A package is fetched by hash and checked with `plx_base::sha256` before
+  hands `now` in on `catalog::Event::Open` when HUD settings open. Boot-time `Load` reads cached revocations without requesting the network. A package is fetched by hash and checked with `plx_base::sha256` before
   it is written. Offline, installed HUDs keep working; the gallery shows the cached index with its date.
 - Why: TVs reading GitHub directly hit API rate limits (UNVERIFIED figure: 60 unauthenticated requests per
   hour per IP) and need tree walks; a bespoke backend means hosting and moderation for no gain over static
   files; content addressing makes caching, revocation and "the preview is this exact file" checkable.
+- Gallery previews may include several native PNGs for the same state and language. The display-only
+  Settings preview and full-size preview cycle those equivalent frames with a quiet hold and an overlapping
+  dissolve; the selected scene, metadata and controls stay fixed. Frames from another state or language
+  never enter that cycle, and a single-frame entry remains static. These are registry preview assets,
+  independent of the package/HUD DSL and its initial 1.0 formats.
 - Registry approval tier (human review plus CI): no red or alarm treatment, legible over the brightest and
   darkest frames CI renders, no Plex or LG marks or impersonation (`docs/distribution.md` section 5.5), a
   redistributable license, previews that match the hash.
@@ -1220,17 +1617,43 @@ this session, no network).
 - Tiers: Built-in, Registry (CI plus review), Unreviewed (sideload, `gh:`, URL). Every tier passes the format
   invariants; only the registry tier is reviewed.
 - Integrity: every package is identified by its sha256, and the index names hashes, so a mirror cannot
-  substitute content. Authenticity: HTTPS first; PR14 adds a detached ed25519 signature over the index, checked
-  against a public key compiled in, through either a small verify-only crate (a Cargo change, so a
-  `make build-bench` table) or OpenSSL EVP through the TV's libcrypto (FFI, so `fw-compat-reviewer`;
-  UNVERIFIED whether reachable). The gallery is on by default in a stable release only after PR14.
+  substitute content. Authenticity: HTTPS first, and since PR14 the gallery accepts only a signed index, in every
+  flavour (PR13 kept it off in stable until then).
+- The signed index. The registry publishes `index.signed` in one file, so the signature and the bytes it covers cannot
+  come from different deploys or CDN generations (Pages serves `max-age=600`): line 1 is a compact JSON header,
+  `{"format":1,"key":"<16 lower-case hex>","sig":"<128 lower-case hex>"}`, then a single `\n`; the rest is the exact
+  bytes of that deploy's `index.json`, and `sig` is pure Ed25519 (RFC 8032: no prehash, no context) over them. `key` is the first 16 hex digits
+  of SHA-256 over the signer's raw 32-byte public key. `index.json` stays for PR13-era builds and gains a `serial`, the
+  UTC epoch seconds at which the publish run built it. The app compiles in two public keys
+  (`catalog::ACCEPTED_KEYS`): the primary, whose private half is the registry repository's `HUD_INDEX_ED25519_KEY`
+  Actions secret, and a standby, whose private half the maintainer holds offline. The primitive is
+  `ed25519-compact` 2.6.0, pinned exactly like `zip`: pure Rust, verify only in this build, `default-features = false`, so it has no
+  dependency of its own (no `getrandom`), no C and no asm; it is strict, refusing a non-canonical `S` and a
+  small-order public key or `R`. It is a Cargo change, so the PR carries a `make build-bench` table; it adds no FFI.
+- Acceptance is all or nothing, in this order: the header parses (the line at most 256 bytes, the index at most
+  `catalog::INDEX_BYTE_LIMIT`, exactly the keys `format` = 1, `key` and `sig`) -> `key` names an accepted key -> the signature
+  verifies over the index bytes -> `catalog::parse` accepts them -> they carry a `serial` -> that `serial` is not lower than
+  the cached index's (equal is accepted). A refusal shows nothing, caches nothing, keeps the cached index, counts as a failed
+  refresh under the daily backoff and logs one line, `hud: index refused cause=` `malformed`, `unknown-key`, `bad-signature`,
+  `index`, `no-serial` or `rollback`. A 304 keeps the cached state. The cache file holds the whole `index.signed` and its ETag and
+  is verified again, by the same function, on every load: a cache that does not verify, which is every PR13-era cache
+  (a bare index), is dropped with its ETag (`hud: index cache refused cause=`), so the next request is unconditional.
+  The signature check and the parse run on the network lane (reply) and the storage worker (cache), never on the frame
+  thread. The rollback floor is the cached serial, so a device with no cache has none.
+- Rotation (no code beyond accepting two keys): to rotate, or on a suspected compromise of the primary, put the standby's
+  private key into `HUD_INDEX_ED25519_KEY` and publish (the index is now signed by the standby, which every shipped
+  app already accepts), generate a new standby, ship an app release whose two accepted keys are {old standby, new
+  standby}, and drop the old primary. A key is never removed from the app before a release that accepts its successor
+  has shipped.
 - Revocation: a revoked hash disables the matching package from every source, sideloads of the same bytes
   included; the fallback is `builtin:classic` and Settings says why. It does not stop an author who changes a
   byte; the invariants are the protection there.
 - What a package can do is bounded by the command vocabulary: no account write, no setting change, no network,
   no delete, no macro (Commands). Attack surface: the strict JSON parser and the SVG subset check (Rust) before
   nanosvg (C), and the compiler (Rust, bounded by the cost model). The format PR ships in-crate seeded mutation
-  tests over `parse + compile` and the SVG checker; a `cargo fuzz` package is PR16.
+  tests over `parse + compile` and the SVG checker; PR16's `cargo fuzz` package (`fuzz/`, `make fuzz-hud`) puts a
+  libFuzzer target on each of them and on the 1.0 bundle reader, the address parser, the registry index parser and
+  the signed-index verifier (which must refuse every input under the shipped keys).
 - Privacy: a registry fetch reveals the TV's IP to the host, like any web fetch; no account or identifier is
   sent.
 
@@ -1239,21 +1662,21 @@ this session, no network).
 Decision: the format is written for models by four supports: a published schema generated from the parser's
 own table, a lint whose every finding names its fix, published examples and a guide, and a vocabulary with one
 spelling per concept and no expressions. Goal: a model given the guide, the schema and one example passes
-`--hud-lint` on the first or second try. External claims here are UNVERIFIED in this session (no network).
+`--hud-lint` on the first or second try. PR12 verifies the stock schema path and a two-iteration
+authoring exercise; the other external comparisons below remain design notes.
 
 1. Schema.
-- Where: `https://plxnative.com/hud/schema/1.N.json`, served from this repo's `site/` (static Pages, F40), so the
+- Where: `https://plxnative.com/hud/schema/{manifest,hud}/1.N.json`, served from this repo's `site/` (static Pages, F40), so the
   URL is app-owned and stable; the registry mirrors it under `schema/`. A package's schema-URL key names it; the
-  strict parser accepts the key, the TV never fetches it, and lint checks its MAJOR.MINOR equals `format`'s.
-- One file per MAJOR.MINOR, immutable once published; a minor only adds, so `1.0.json` validates every 1.0
-  package forever.
+  strict parser checks its document kind and version. The manifest URL follows `package_format` and the HUD URL follows `hud.format`.
+- One schema per document kind and MAJOR.MINOR. Each declared version keeps its published contract when later minors extend it.
 - One source: `hud_format::schema` holds a descriptor table (per key: type, closed values, numeric range,
   required, state-keyable; per command: its typed parameters). The strict parser walks it and
-  `plxnative-sim --hud-schema` serializes it; nothing is hand-written. The emitted file is a committed golden
+  `plxnative-sim --hud-schema manifest|hud --version 1.0` serializes it; nothing is hand-written. The emitted file is a committed golden
   that a test regenerates and diffs. The commands are a `oneOf` keyed by `const` on `command`, each branch
   listing its parameters with `additionalProperties: false`, so a validator reports a wrong parameter at the
   item.
-- Agreement: the registry CI runs a stock validator (Python `jsonschema`, which implements 2020-12, UNVERIFIED)
+- Agreement: the registry CI runs a stock validator (Python `jsonschema` 4.26.0, exercised with Draft 2020-12 in PR12)
   over the whole fixture corpus and asserts that everything the parser accepts, the schema accepts, and that
   every key, type or value error the schema reports, the parser reports at a JSON pointer that equals or extends the schema's (a stock validator reports a bad parameter
 at the ITEM, through the `oneOf`, where the parser names the key). The schema is
@@ -1268,24 +1691,29 @@ at the ITEM, through the `oneOf`, where the parser names the key). The schema is
 2. Lint.
 - `plxnative-sim --hud-lint <file> [--format text|json] [--lang all|<tag>]`; exit 0 clean, 1 findings, 2 usage.
   It runs to the end and reports EVERY finding (parse, then compile per state, slot and language), sorted by
-  pointer, so one round fixes many.
+  member and pointer, so one round fixes many.
 - A finding: `code` (stable, never reused, listed in the guide), `severity` (`error` or `warning`; a missing
-  rung of a `by: "setting"` face map is the warning), `path` (an RFC 6901 pointer), `rule` (the invariant's name
+  rung of a `by: "setting"` face map is the warning), `file` (archive member or null), `path` (a document-local RFC 6901 pointer), `rule` (the invariant's name
   as in this plan), `message`, `hint` (a concrete fix), `nearest` (closest valid names by edit distance over
   the closed vocabulary), and context `state`, `slot`, `lang`, `rects` where they apply. JSON output:
-  `{"lint": 1, "file": ..., "findings": [...]}`. SARIF 2.1.0 was weighed and left for later: a larger surface
+  `{"protocol": 1, "file": ..., "package_sha256": ..., "findings": [...], "costs": [...]}` (`costs`, one object per state, is the information
+  lines of the last bullet below; the published `*.lint.json` examples carry the findings alone). SARIF 2.1.0 was weighed and left for later: a larger surface
   for no gain over JSON, which the registry CI turns into PR annotations.
 - Example: `{"code": "HUD-E0301", "path": "/layout/block/2/cells/0/segment/items/1/command", "rule":
   "command-known", "message": "unknown command skip_back", "hint": "a relative jump is the command seek with a
   signed by in seconds: by -10", "nearest": ["seek"]}`.
+- `HUD-E0905` rejects an interactive descendant of a card template; move it into a band outside the card.
+- `HUD-E0904` rejects a playbar band whose `chrome` is omitted or `fades`: the bar and its preview must stay
+  visible through a scrub. Declare `chrome: steady` on that band, keeping fading controls in separate bands.
 - Codes are grouped by hundreds per rule family. Beyond the example: `HUD-E0601` app text does not fit (context `lang`,
   the string, its measured width, the room, the rect it meets); `HUD-W0602` app text fits but inside `CI_TEXT_SKEW`
   (an error in registry CI); `HUD-E0701` an SVG element outside the mask subset (for `linearGradient`,
   `radialGradient` and `stop` the hint reads "HUD assets are alpha masks tinted by the app; a gradient would be
   discarded, so draw the mark in one colour"); `HUD-E0702` an SVG attribute outside it (`fill`, `stroke`, `opacity`,
   `style`: "colour comes from the face's ink").
-- Information lines, not findings: the commands the app will fold into More, and the menu side each opener
-  gets in each state.
+- Information lines, not findings: every state's cost against its class's ceiling (`--hud-lint` prints them, a
+  `costs` array in JSON; a state over is the finding `HUD-E1401`), the commands the app will fold into More, and the menu side each opener gets in each
+  state.
 - What JSON Schema cannot express, lint reports with numbers: the z-order census (both rects, their groups and
   z, the state and slot); the caption band (computed top, `MIN_CONTROLS_TOP_Y`, the element too high, by how
   many px); reachability (R1, R3, R4); menus (the room on each side against `need_h`); cost (per state against
@@ -1298,8 +1726,8 @@ at the ITEM, through the `oneOf`, where the parser names the key). The schema is
 
 3. Examples and a guide.
 - Published beside the schema (`site/hud/examples/`, mirrored in the registry's `examples/`):
-  `reference.plxhud.json` (above); `classic.plxhud.json`, emitted by `--hud-export builtin:classic` from the
-  embedded JSON, never copied; small variants `minimal` (the smallest valid package: a playbar and a `more`
+  `reference.plxhud` (above); `classic.plxhud`, exported with `--hud-export builtin:classic --out classic.plxhud` from the
+  embedded canonical archive and checked against the authored source directory; small variants `minimal` (the smallest valid package: a playbar and a `more`
   disc), `hero-center` (a `toggle_play` hero), `tabs` (openers as pills), `palette`. Each invalid fixture of the
   corpus is published with its lint output, so a model sees error and fix side by side. Every example is a
   golden linted in CI, so none can rot.
@@ -1352,9 +1780,9 @@ state matrix before and after, via `ui-sim`; TV work holds the TV lock around th
 | PR11 | Install from address | PR10 |
 | PR12 | Registry repository and authoring kit | PR6, PR8 |
 | PR13 | In-app gallery | PR10, PR11, PR12 |
-| PR14 | Signed index (gates the stable default) | PR12, PR13 |
+| PR14 | Signed index (shipped; it gated the stable default) | PR12, PR13 |
 | PR15 | Authoring tools | PR6 |
-| PR16 | `cargo fuzz` package | PR5 |
+| PR16 | `cargo fuzz` package over the package and registry parsers | PR5 |
 | PR17 | Owner-gated: lift captions clear of open sections | PR8 |
 
 PR1. Shared menu placement.
@@ -1411,8 +1839,8 @@ PR5. `appkit::hud_format`.
   T=hud_format` with a nonzero count, seeded mutation tests, `make check`. Risk: schema churn before PR7 proves
   classic; mitigated by reviewing PR5 with PR7 and by `builtin_classic_passes_every_invariant` here.
 
-PR6. Schema, examples, site: `plxnative-sim --hud-schema`, `--hud-export builtin:classic`,
-`site/hud/schema/1.0.json` committed as a golden with a drift test, `site/hud/examples/` linted in CI. No crate.
+PR6. Schema, examples, site: `plxnative-sim --hud-schema manifest|hud --version 1.0`, `--hud-export builtin:classic`,
+`site/hud/schema/{manifest,hud}/1.0.json` committed as goldens with drift tests, `site/hud/examples/` linted in CI. The bundle reader and canonical writer use the pinned minimal-feature ZIP crate.
 
 PR7. One renderer for the compact HUD.
 - Goal: `player_hud::render` draws a `CompiledHud` from `HudModel`; `classic.json` embedded; the hand-written
@@ -1423,7 +1851,8 @@ PR7. One renderer for the compact HUD.
   `:126`, test `:2400`), so the cold-clock drop does not return. A dev trigger `plxnative-hud=<path>` under
   `devtriggers` (F41) boots the sim with a package.
 - Verify: pixel-identical compact, Up Next and Skip states; the reference compact state renders in the sim; the
-  TV check with `ARM_PROFILE=release` and the `profile-tv` tools, which sets the compact ceiling (Cost).
+  TV check with `ARM_PROFILE=release` and the `profile-tv` tools, which measures the compact states (PR7 stored no
+  ceiling; PR19 sets all twelve from the states run, Cost).
 - Risks: frame time on the TV (the draw list must not allocate).
 
 PR8. Sections.
@@ -1432,11 +1861,15 @@ PR8. Sections.
   shared appkit module; `rect.bleed` and `rect.h`, `actions.axis`, `text.leading`. `OverlayKind::Info` and `OverlayKind::Chapters` go: 48 sites in 9 files
   (`git grep -n "OverlayKind::Chapters\|OverlayKind::Info" -- 'rust-modules/*.rs' | wc -l` prints 48, `-l` 9);
   Tracks, More and Timing stay overlays. The fps scenes selected by overlay word (`tests/manifest.json:1418`
-  "info", `:1577` "chapters") move to the HUD's section word; how the heartbeat publishes it is UNVERIFIED (today
-  the word is the topmost surface's `Screen::name`) and this PR settles it.
+  "info", `:1577` "chapters") move to the HUD's section word. Settled in stage 2b: `overlay=` keeps meaning the
+  topmost modal surface (`none` over a bare player), the heartbeat prints ` section=<chapters|info|chapters_info>`
+  right after it while the page holds a section open (`app/words.rs::section_word`, absent with none open), and the
+  two scenes pin `"overlay": "none"` plus a `"section"` key that `tests/run.py::select_section` applies to the
+  heartbeats they grade. UNVERIFIED on the set until a coordinator's `--fps-player` run enters both scenes.
 - Verify: classic's info state pixel-identical; classic's chapters state identical except D11's stated changes
   (scroll rule, focused-name marquee), shown before and after; modal Down-to-tabs and BACK sequences pinned; the
-  reference's three states render; TV calibration of the one- and two-section ceilings (Cost). Replay: no fixture
+  reference's three states render; TV measurement of the one- and two-section states (PR8 stored no ceiling; PR19 sets
+  all twelve from the states run, Cost). Replay: no fixture
   drives the player (F33), but if a recorded state SHAPE string moves (the player screens' shapes gain the section
   set and the control ids), `SCREEN_SHAPES_PIN` moves and all three anchors are re-recorded for the shape alone
   (README `:115-127`).
@@ -1444,7 +1877,7 @@ PR8. Sections.
 PR9. The More fold.
 - Goal: `more_menu::Action::Hud(HudCommand)` performed through PR3's performer; the folded rows from the compiled
   package; i18n keys in all eleven catalogs (`be` looked up per the repo's dictionary rule) with a `fit_report` over
-  More's FormTable (new keys only for Previous, Next and the track-menu row; R2); `OverlayKind::More`'s
+  More's FormTable (one new key, `widgets.menu.previous_episode`; Next and the track-menu row reuse `widgets.next.episode` and `settings.audio.title`; R2); `OverlayKind::More`'s
   address becomes a `MorePage` so `page: speed` opens on Speed.
 - Verify: a package with no previous/next folds both and the rows perform them; classic folds nothing (its More
   root unchanged, pixel-identical); `fit_report` clean in every shipped language.
@@ -1454,47 +1887,94 @@ PR10. Store, local install, selection, drop folder.
   literal so the built-in's own file parses; a sideloaded or registry file claiming it must never collide with the
   built-in's Settings entry or the fallback target). `data::hudpacks::HudStore` (pure; events `Refresh`, `Install`, `InstallDrop`, `Selected`, `Removed` in and
   the answers `Scanned`, `Read`, `Validated`, `Written`; effects `ScanDir`, `ReadFile`, `WriteFile`, `Delete`,
-  `Validate`, `Selection`, `Notice`), runners in `app/adapters/huds.rs` on the storage worker, `paths::hud_candidates()`,
-  a `Profile` `setting!` with the install fallback, and `SettingsPage::PlayerHud`, a FormTable keyed by package id
-  (not a `PickerKind`, a static vocabulary, F32) with a `fit_report`; a compile failure in the current language falls
-  back per language with the `hud: fallback` line and the Settings reason (`settings.hud.unfit_language`, eleven catalogs,
-  `fit_report`), Text fit.
+  `Validate`, `Selection`, `Notice`), runners in `app/adapters/huds.rs` on the storage worker, `paths::hud_candidates()`.
+  PR10 landed the chosen HUD as a per-profile `Row` (`HudSelectionPref`), not a `setting!`, because its value is a
+  package-id `String` and `Setting::Value` is `Copy`; its accessors are `effective_hud`, `stored_effective_hud` and
+  `persist_profile_hud` (a profile that has not picked reads the install-wide key). Also `SettingsPage::PlayerHud`, a FormTable keyed by package id
+  (not a `PickerKind`, a static vocabulary, F32) with a `fit_report`; the driver compiles a selected package in three
+  ticks (the fit, the price, the load) and a refusal in the current language (a text that does not fit, a cost over a
+  ceiling, or a price model that cannot be read) falls back per language with the `hud: fallback` line and the Settings
+  reason (`settings.hud.unfit_language`, eleven catalogs, `fit_report`), Text fit.
 - Files: `data/src/hudpacks.rs`, `ci/module-layers.ini`, `docs/module-layers.md`, `ci/machines.ini`, `base/src/paths.rs`,
   `plex/src/plex/session/prefs.rs`, `screens/src/family.rs`, `screens/src/preferences*`, `src/app/adapters/`.
 - Verify: a dropped or fetched file with id `builtin:classic` is refused and the built-in stays selectable; machine
   tests (event in, effect out), `ci/check-machine-shape.py`, ledgers not grown, the sim with a fixture
   pack in the drop folder, the TV under the Dev Mode install.
 
-PR11. Install from address: the bounded fetch in `net/src/net.rs` (`fw-compat-reviewer`), the Fetch effect, the
-address row. Verify with a mock HTTP server, then a real GitHub release fetch on the TV and the CA question.
+PR11. Install from address (shipped): the bounded fetch in `net/src/net.rs` (`fw-compat-reviewer`), the address parser
+in `hudpacks/address.rs`, the store's Fetch / Fetched / InstallOffer / DeclineOffer, the runner's fetch lane, the address
+row and the offer prompt. Verified on the host (parser, store, runner and page tests; the bounded door against a local
+server). STILL OWED on the set: a real GitHub release fetch and the CA question.
 
-PR12. Registry repository: `plxnative-huds` with CI (lint, xvfb previews, diff), the publisher (index, packs, revoked
-list), Pages, and the authoring kit (`AGENTS.md`, `llms.txt`, `AUTHORING.md`, examples, the schema mirror, the
-schema/parser agreement test); in this repo, the `plxnative-sim` release artifact. Verify with a seeded PR of two
-sample HUDs. Risk: the pinned simulator drifting from shipped apps; pin per app release and render each entry with
-the oldest app in its range. Also: the release re-lint job (`repository_dispatch` from this repo's release workflow,
-plus a weekly schedule), the `unfit` and `app.max` writes and the author issue, and the simulator-to-TV skew measurement
-that sets `CI_TEXT_SKEW` (Text fit; its TV part under the TV lock).
+PR12. Registry repository (shipped): [plxnative-huds](https://github.com/GLinnik21/plxnative-huds) with CI
+(lint, xvfb previews, diff), the publisher (index, original-byte packs, revoked list),
+[Pages](https://huds.plxnative.com/), and the authoring kit (`AGENTS.md`, `llms.txt`, `AUTHORING.md`,
+examples, schema mirror and schema/parser agreement test); this repo publishes the `plxnative-sim` artifact.
+[Seeded PR #1](https://github.com/GLinnik21/plxnative-huds/pull/1) passed 70 Reference and 32 Minimal native Linux
+states, all eleven languages, and the two-iteration authoring exercise. Public readback matched all 87 catalog files.
+Immutable per-release pins select the oldest compatible app. App-release dispatch and the weekly re-lint backstop
+record `unfit` and `app.max` and deduplicate author issues; incompatible executable protocol fixtures exercise failure
+and recovery. A live app probe triggered the registry receiver and its green, landed compatibility PR. The first
+actual stable app release carrying the SDK remains a future observation; the current bootstrap is a source-bound
+development utility. The real TV/Linux corpus measures 12,276 widths and sets per-rung registry-only skew margins
+of 4–9 px, leaving TV admission unchanged. The registry's
+[acceptance record](https://github.com/GLinnik21/plxnative-huds/blob/main/IMPLEMENTATION.md) links the exact runs,
+source pins and verification evidence.
 
-PR13. Gallery: a Settings FormTable page with preview art through the image cache, the refresh policy, updates by
+PR13. Gallery (shipped, behind a flavour gate until PR14): a Settings FormTable page with preview art through the image cache, the refresh policy, updates by
 `version`, revocation, `unfit` entries hidden or offered as their update (Text fit). Verify with mock index tests
 (304, offline, revoked, format too new, unfit in the current language), sim captures, a TV pass.
 
-PR14. Signed index: ed25519 over `index.json`, two accepted public keys compiled in, the key in the registry's
-Actions secrets, a rotation plan; tests with good, bad and missing signatures; the build-bench table or the
-fw-compat review, by the primitive chosen.
+PR14. Signed index (shipped; the registry half, which publishes `index.signed`, is plxnative-huds#7, merged):
+ed25519 over `index.json` as one `index.signed` file, two accepted public keys compiled in, the primary's private key in
+the registry's Actions secrets, the rotation plan, and both flavour gates removed (the page's `gallery_enabled` field and
+the Bridge's `ENV_STEERABLE || flavour()` test on `HudCmd::Open`) so stable shows the gallery and fetches the index
+("Trust and safety"). The primitive is the verify-only pure-Rust `ed25519-compact`, so the evidence is the `make build-bench` table and
+no `fw-compat-reviewer` (no FFI, no new library). Verified on the host: the verifier against both keys, every header
+fault, a flipped index or signature byte, a signature over another body, a missing or lower serial, the cache
+re-verified on load (tampered, PR13-era), every refusal keeping the cached index under the backoff, all with
+TEST ONLY keys, and the Settings page's `Open` reaching the catalog in a build with no flavour.
+Verified against the live registry and on the TV: `index.signed` carries the primary's key id and a serial, its body equals `index.json`, and the stock `openssl`
+recipe accepts it; a release build on the TV dropped the PR13-era cache (`cause=malformed`), fetched and accepted the live index (Minimal and Reference, no refusal
+logged), and after a relaunch verified the cache it had written, with no `hud:` line and no new fetch. Not verified on the TV: a tampered or rolled-back index
+(the host tests cover every refusal cause).
 
-PR15. Authoring tools: `tools/hud-dev` (serves a package over LAN http with a version counter; the TV re-fetches a
-dev source on a key while the dev row is focused), `plxnative-sim --hud <file>` rendering the state matrix locally,
-later a static web editor on the site.
+PR15. Authoring tools (shipped): `tools/hud-dev` (Python standard library, runs on macOS's `/usr/bin/python3`) bundles a
+package source with `tools/hud_package.py` (the simulator's `--hud-pack`, never a second packer), lints it with
+`plxnative-sim --hud-lint` on every change (it polls mtimes), serves the last CLEAN bundle over plain http on the
+Mac's RFC 1918 address, and prints the address to type under Settings > Player HUD > "Install from address". A source
+with findings is printed and not served; the previous clean bundle stays up. Every clean change is served under a
+strictly higher version: `Semver` is numeric `MAJOR.MINOR.PATCH` only (no pre-release, so `1.2.0-dev.7` cannot be
+ordered), so the tool raises the PATCH, never below the author's own, by the seconds since 2026-01-01 so that a
+restart still lands above what the set holds, and never reuses a number. On the set, a pack installed from a
+development source remembers that address (`Entry::dev_source`, persisted in `installed.json`, dev sources only), and
+Play on its focused row in the Player HUD page sends the same `HudCmd::Fetch` "Install from address" does: the offer
+dialog follows, and OK installs. The confirmation is kept. The dev patch outranks a later release that only raises the
+patch (a dev `1.0.26000000` makes the published `1.0.4` NotNewer), so the comparator is left alone and the author is told, by
+the recipe and the tool's own output, to remove the dev install (the page's Remove row) before installing the published one.
+The local state-matrix preview is
+`tools/hud_preview.py --hud <file>` (already on main), the PR15 "`plxnative-sim --hud <file>`" of this plan; a static web
+editor stays later. Verified on the host (the store, the page, the tool against a stub simulator and a local HTTP
+client).
+On a debug build on the television, with a dev-source install seeded by hand, Play on its row fetched the next
+`tools/hud-dev` build over the home network and showed the install offer as a development source; Install replaced it,
+the store kept the address, and the Remove row took it out. Not verified on the set: typing an address into "Install
+from address", because the remote harness cannot type into that field (its text token reaches only Search).
 
-PR16. A `cargo fuzz` package over `parse + compile` and the SVG checker, with its `make build-bench` table.
+PR16. `fuzz/`, a `cargo fuzz` package outside the `rust-modules` workspace: one libFuzzer target per untrusted-input
+parser (`admit`, `bundle::read`, `bundle::archive::read`, `svg_subset::check_asset`, `address::parse`,
+`catalog::parse`, the signed-index verifier `catalog::verify` / `Reply::http` and the registry cache record), each
+asserting what its code promises (the verifier: never accepts a byte string under the shipped keys), seeded from the
+repository's own fixtures. `make fuzz-hud [T=<target>] [SECS=60]` runs it; `.github/workflows/fuzz.yml` builds every target on a
+pinned nightly for a PR that touches them and runs them weekly. Its `make build-bench` table is in the PR.
 
-PR17. Owner-gated: a per-state caption band with a lift clamp, so an open section lifts captions clear of itself;
-it changes classic's info and chapters frames, which is why it waits for the owner.
+PR17. Owner-gated: captions rise clear of an open section (section "Captions", "Captions clear of an open section"):
+a rise per Position on `HudBand`, aimed from the open block's height the HUD reports and moved by a spring in
+`HudMotion`, with the safe-area clamp and captions drawn above the sections. It changes the frames of classic's info
+and chapters states that carry a caption, which is why it waited for the owner.
 
-No PR adds a dependency before PR14 (the schema is written from the descriptor table, F41). PR11 and PR14 may touch
-the curl or crypto path and get `fw-compat-reviewer`. Each PR runs `doc-claim-auditor` after behaviour changes and
+The bundle implementation adds the pinned minimal-feature ZIP dependency, with before/after build-bench and ARM compatibility evidence. The schema remains generated from the descriptor table. PR11 touched
+the curl path and got `fw-compat-reviewer`; PR14 took a pure-Rust crate and needed none. Each PR runs `doc-claim-auditor` after behaviour changes and
 `pr-reviewer` on its combined diff before it opens.
 
 ## Verification summary
@@ -1504,7 +1984,7 @@ the curl or crypto path and get `fw-compat-reviewer`. Each PR runs `doc-claim-au
 - Goldens: `builtin_classic_passes_every_invariant`, `classic_is_pixel_identical`,
   `reference_passes_every_invariant`, one invalid fixture per invariant, the schema drift test, the agreement test.
 - Sim: the full state matrix for classic before and after PR2, PR7 and PR8; the reference's three states.
-- TV: the cost calibrations in PR7 and PR8 (`ARM_PROFILE=release`, `profile-tv`); the drop folder and the address
+- TV: the cost measurements in PR7 and PR8 (`ARM_PROFILE=release`, `profile-tv`; no ceiling stored, PR19 sets all twelve); the drop folder and the address
   install under Dev Mode; HBC if such an install exists here (UNVERIFIED).
 
 ## Out of scope
@@ -1514,8 +1994,7 @@ the curl or crypto path and get `fw-compat-reviewer`. Each PR runs `doc-claim-au
 - Replacing any app-owned surface (I1). Commands that write the Plex record, change a setting, start a network
   request of their own, exit the app or delete. Direct quality and speed buttons (reached through `open_more`).
 - Press-and-hold commands (FF/REW-style held controls) and a hold behaviour per control: hold stays app-owned.
-- Top-anchored interactive layouts (1.1). A designable Skip pill (a later minor). Lifting captions clear of open
-  sections until the owner approves PR17.
+- Top-anchored interactive layouts (a later minor). A designable Skip pill (a later minor).
 - A relay or backend that stores uploads, a LAN listener on the TV, USB until verified. Ratings, comments or payments
   in the registry; telemetry of the HUD id.
 
@@ -1526,14 +2005,15 @@ the curl or crypto path and get `fw-compat-reviewer`. Each PR runs `doc-claim-au
 - Whether `p.text`'s y is the glyph top or a baseline (changes no offset; Package format, `leading`).
 - Whether the strict reader exposes an object's pairs in document order (state-keyed values).
 - Whether `card_row`'s tile paint can draw the over-video rim in place of the shader ring (D11).
-- The heartbeat word for an open section (PR8).
+- That the `info-panel` and `chapters-panel` fps scenes enter their scene on the set under the ` section=` word (PR8
+  stage 2b settled the word; the host tests grade the table, only a TV run grades the scenes).
 - Whether a rooted set runs under one of the two jails; HBC availability for testing; USB mounts.
-- The TV's CA set and `objects.githubusercontent.com`; DNS for a registry subdomain; GitHub's unauthenticated rate
-  limit figure; Homebrew 4.0's API move.
+- The TV's CA set and `objects.githubusercontent.com`; GitHub's unauthenticated rate limit figure; Homebrew 4.0's
+  API move.
 - OpenSSL EVP reachability through the TV's libcrypto.
 - External format facts (JSON Schema 2020-12 support in Python `jsonschema`, DTCG, Adaptive Cards, DivKit, Lottie,
   `llms.txt`).
-- How far the simulator's and the TV's text widths differ, and the firmware's SDL_ttf and FreeType versions (Text fit).
-- Which step of the release workflow hosts the registry dispatch (Text fit).
+- The firmware's SDL_ttf and FreeType version names. PR12 records the native SDL_ttf library hash and measured width differences (Text fit).
+- The first stable release's live dispatch: the hook is in the simulator workflow's post-upload step; the bootstrap artifact is explicitly a development prerelease (Text fit).
 - Which attributes and elements a later `art` kind's subset should admit beyond the gradients (SVG assets).
 - What a held OK does on a HUD disc today: not read in this session; it stays app-owned whatever it is.

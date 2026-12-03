@@ -175,6 +175,41 @@ fn switching_profile_leaves_the_container_holding_nothing_of_the_previous_profil
     );
 }
 
+/// **Each `settings-*` fps scene's boot target stands on the page whose heartbeat word the scene selects on.**
+/// `tests/manifest.json` names a `plxnative-settings=<target>` trigger and an `overlay` word; the harness grades
+/// the frames that print the word, so a target that opened another page (or the root, as an unknown one does)
+/// would leave the scene with no samples or, worse, another page's. The pairs are READ from the manifest (every
+/// scene that names a `plxnative-settings` trigger and an `overlay`), not transcribed. About answers the Legal
+/// index's word, which is why it has a boot target and no scene of its own.
+#[test]
+fn each_settings_fps_scene_boot_target_prints_the_overlay_word_the_scene_selects_on() {
+    let _g = plx_base::testlock::serial();
+    let manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../../../tests/manifest.json")).expect("manifest.json parses");
+    let mut checked = 0;
+    for scene in manifest["fps_scenes"].as_array().expect("fps_scenes is an array") {
+        let name = scene["name"].as_str().unwrap_or("?");
+        let (Some(target), Some(word)) = (
+            scene["triggers"]["plxnative-settings"].as_str(),
+            scene["overlay"].as_str(),
+        ) else { continue };
+        let page = crate::dev::scenarios::settings_boot_page(target)
+            .unwrap_or_else(|| panic!("scene {name}: no such boot target {target:?}"));
+        let mut d = Dispatcher::<AppHost>::new();
+        let mut rig = Bridge::for_test(|| 0);
+        frame(&mut d, &mut rig, AppArg::Home, tick(0), vec![]);
+        open_settings_at(&mut d, page);
+        for ms in 1..=40 {
+            frame(&mut d, &mut rig, AppArg::Home, tick(ms * 16), vec![]);
+        }
+        assert!(settings_up(&d), "scene {name}: the Settings surface is up");
+        assert_eq!(overlay_word(&d), Some(word), "scene {name}: the heartbeat word of the page {target:?} boots");
+        checked += 1;
+    }
+    assert!(checked >= 14, "the manifest's settings scenes were found ({checked})");
+    assert!(crate::dev::scenarios::settings_boot_page("no-such-page").is_none());
+}
+
 /// **A profile switch dismisses an open Settings surface, at once.** The Playback page names the
 /// seated profile and lists that profile's own picks, so it must not survive the switch to the next
 /// one: it would say "for Maya" over Noah's values for as long as it stayed up. The surfaces go
@@ -363,7 +398,7 @@ fn leaving_the_player_with_a_panel_up_returns_the_page_in_the_route_s_own_frame(
     frame(&mut d, &mut rig, AppArg::Home, tick(0), vec![]);
     let home = d.nav.top_page().map(|e| e.id);
     assert_eq!(frame(&mut d, &mut rig, AppArg::Player, tick(1), vec![]).0, "player");
-    open_player_overlay(plx_media::route::idle_session_for_test(), plx_data::stores::metadata::MetadataStore::default().view(), &mut d, OverlayKind::Info);
+    open_player_overlay(plx_media::route::idle_session_for_test(), plx_data::stores::metadata::MetadataStore::default().view(), &mut d, OverlayKind::More { page: None });
     frame(&mut d, &mut rig, AppArg::Player, tick(2), vec![]);
     assert!(player_overlay_up(&d), "the panel is on the player page's own ModalStack");
     // …`exit_player`'s own order: the panels are dismissed, then the route is the origin's.
@@ -378,8 +413,8 @@ fn leaving_the_player_with_a_panel_up_returns_the_page_in_the_route_s_own_frame(
 /// answers to, so a viewer who turned Stats on from `More` had no way back to the control that
 /// turns it off. `bridge::player_diagnostics_visible` is the decision `app/run.rs`'s player
 /// branch gates `app.diagnostics.draw()` on; this exercises it directly against the real
-/// `ModalStack`, across all four overlay kinds — the bug generalizes to `Tracks`/`Info`/
-/// `Chapters` too, since each is anchored well inside the panel's near-full-width rect.
+/// `ModalStack`, across every overlay kind — the bug generalizes to `Tracks` too, since each is
+/// anchored well inside the panel's near-full-width rect.
 #[test]
 fn player_diagnostics_hide_behind_any_open_player_overlay() {
     use plx_screens::player::overlay::OverlayKind;
@@ -398,8 +433,6 @@ fn player_diagnostics_hide_behind_any_open_player_overlay() {
     );
     for kind in [
         OverlayKind::Tracks { tab: 0 },
-        OverlayKind::Info,
-        OverlayKind::Chapters,
         OverlayKind::More { page: None },
     ] {
         open_player_overlay(
@@ -431,6 +464,43 @@ fn player_diagnostics_hide_behind_any_open_player_overlay() {
     }
 }
 
+/// **The Stats panel stays behind an open HUD section too.** On `main` the Info card and the Chapters strip were
+/// `PlayerOverlay` surfaces, so `player_diagnostics_visible` held the panel back while either was up (and while one
+/// faded out); a section is the page's own state, not a surface, so the gate reads the page's sections as well. The
+/// rows are the ones `player_diagnostics_hide_behind_any_open_player_overlay` had before the switch: open, and
+/// closed once the fade has settled.
+#[test]
+fn player_diagnostics_hide_behind_an_open_hud_section() {
+    use plx_appkit::player_hud::command::Section;
+    let _g = plx_base::testlock::serial();
+    let mut d = Dispatcher::<AppHost>::new();
+    let mut rig = Bridge::for_test(|| 0);
+    let mut t = 0u32;
+    let mut next = |d: &mut Dispatcher<AppHost>| {
+        t += 1;
+        frame(d, &mut rig, AppArg::Player, tick(t * 16), vec![])
+    };
+    next(&mut d);
+    assert!(player_diagnostics_visible(&d), "nothing is open yet");
+    toggle_player_section(&mut d, Section::Info);
+    for _ in 0..4 {
+        next(&mut d);
+    }
+    assert!(player(&d).is_some_and(|p| p.hud.sections.contains(Section::Info)), "premise: the section opened");
+    assert!(!player_diagnostics_visible(&d), "Info is open: the panel stays clear of it");
+    toggle_player_section(&mut d, Section::Info);
+    next(&mut d);
+    assert!(player(&d).is_some_and(|p| !p.hud.sections.any()), "premise: the section is closed");
+    assert!(!player_diagnostics_visible(&d), "a section fading out still counts, as a fading panel did");
+    for _ in 0..200 {
+        next(&mut d);
+        if player_diagnostics_visible(&d) {
+            break;
+        }
+    }
+    assert!(player_diagnostics_visible(&d), "closed: the panel draws again once the fade has settled");
+}
+
 /// Phase 5b: the Settings surface is PRESENTED on the tree, owns input from its first frame,
 /// names the heartbeat word of its top page, walks its own stack on BACK (root → Legal →
 /// back → root) and only then lets the container dismiss it — with the app's page untouched.
@@ -448,7 +518,7 @@ fn the_settings_surface_owns_input_and_walks_its_own_stack() {
     assert_eq!(overlay_word(&d), Some("settings"));
     assert_ne!(d.nav.input_owner(), home_owner, "Settings takes input from its Home host");
     assert!(host_frozen(&d));
-    // DOWN x3 to Legal notices (signed out: Playback, Language, Privacy, Legal, About)
+    // DOWN x4 to Legal notices (signed out: Playback, Language, Privacy, Diagnostics, Legal, About)
     let mut t = 2;
     let mut press = |d: &mut Dispatcher<AppHost>, rig: &mut Bridge, key: Key| {
         let ev = script_key(key, tick(t));
@@ -457,7 +527,7 @@ fn the_settings_surface_owns_input_and_walks_its_own_stack() {
         frame(d, rig, AppArg::Home, tick(t), vec![]);
         t += 1;
     };
-    for _ in 0..3 {
+    for _ in 0..4 {
         press(&mut d, &mut rig, Key::Down);
     }
     press(&mut d, &mut rig, Key::Ok);
@@ -472,6 +542,159 @@ fn the_settings_surface_owns_input_and_walks_its_own_stack() {
         "BACK at the surface's own root dismisses it"
     );
     assert_eq!(d.nav.tabs.stack.depth(), 1, "the app's page never moved");
+}
+
+/// **The Player HUD page offers the finish-time switch only while the HUD that draws declares the lane**
+/// (v0.10.0-rc1: it was offered over a package that cannot draw it). A switch is on the page for a seated profile
+/// over the built-in HUD (HUD format 1.1, `playbar.end_time_width`), goes when a package without the lane is taken
+/// into use, and returns with one that has it; the page is told when the HUD changes, not only when it opens.
+#[test]
+fn the_finish_time_switch_follows_whether_the_hud_in_use_declares_the_lane() {
+    let mut world = World::new("hud-end-time-capability");
+    world.step(vec![]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    world.bridge.huds_watch(tx);
+    world.bridge.huds_profile_seated = true;
+    let latest = |rx: &std::sync::mpsc::Receiver<plx_screens::hud_settings::HudList>| rx.try_iter().last().map(|list| list.end_time.is_some());
+    let classic = plx_appkit::player_hud::loaded::classic_for_test();
+    assert!(classic.declares_end_time(), "the built-in declares the lane");
+    world.bridge.seed_player_compiled(classic.clone());
+    assert_eq!(latest(&rx), Some(true), "offered over the built-in");
+    world.bridge.seed_player_compiled(plx_appkit::player_hud::loaded::reference_for_test());
+    assert_eq!(latest(&rx), Some(false), "withdrawn over a package with no lane, the page told at once");
+    world.bridge.seed_player_compiled(classic);
+    assert_eq!(latest(&rx), Some(true), "and back");
+    world.bridge.huds_profile_seated = false;
+    world.bridge.huds_publish();
+    assert_eq!(latest(&rx), Some(false), "no profile, no switch");
+}
+
+/// The gate that kept the registry out of the stable install sat on the Bridge's `HudCmd::Open` arm
+/// (`ENV_STEERABLE || flavour().is_some()`), a second copy of the field PR14 deleted from the page, so the
+/// gallery showed in stable and never fetched `index.signed`. This suite builds with no flavour in its app
+/// directory and without `hostsim`, which is the stable install's answer to both halves of that test.
+#[test]
+fn opening_the_player_hud_settings_asks_the_registry_in_the_stable_install_too() {
+    assert!(plx_base::paths::flavour().is_none(), "this test stands for the stable install");
+    let dir = std::env::temp_dir().join(format!("plx-hud-gallery-open-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let _cleanup = Cleanup(dir.clone());
+    let mut world = World::new("hud-gallery-opens");
+    world.step(vec![]);
+    let classic = plx_appkit::player_hud::loaded::load_classic("0.10.0", plx_platform::i18n::current(), world.bridge.measure());
+    world.bridge.huds = crate::app::adapters::huds::HudDriver::started_in(dir, classic, "0.10.0");
+    assert!(!world.bridge.huds.store().catalog().refresh_failed);
+    open_settings_at(&mut world.d, SettingsPage::PlayerHud);
+    world.settle(40);
+    for _ in 0..8 { world.bridge.huds_tick(false); }
+    // The runner is offline, so a request that was made is a refresh that failed; none made is none failed.
+    assert!(world.bridge.huds.store().catalog().refresh_failed, "the Open command reached the catalog and dialled");
+}
+
+fn hud_preview_world(name: &str) -> World {
+    let mut world = World::new(name);
+    world.step(vec![]);
+    let index = plx_data::hudpacks::catalog::parse(include_bytes!(
+        "../../../tests/fixtures/hud-gallery/index.json"
+    )).unwrap();
+    let sha = index.entries.iter().find(|package| package.name == "Reference").unwrap().sha();
+    open_settings_at(&mut world.d, SettingsPage::HudDetail(sha));
+    world.settle(40);
+    let list = plx_screens::hud_settings::HudList {
+        catalog: plx_data::hudpacks::catalog::Snapshot {
+            index: Some(std::sync::Arc::new(index)),
+            ..Default::default()
+        },
+        app_version: "0.10.0".into(),
+        language_tag: "en".into(),
+        ..Default::default()
+    };
+    assert_eq!(world.bridge.huds_pages.len(), 1);
+    world.bridge.huds_pages[0].0.send(list.clone()).unwrap();
+    world.frames(2);
+    assert_eq!(overlay_word(&world.d), Some("hud-detail"));
+    world.press(Key::Ok);
+    assert_eq!(world.bridge.huds_pages.len(), 2);
+    for (page, ..) in &world.bridge.huds_pages { page.send(list.clone()).unwrap(); }
+    // Let the shared route spring settle: during a push both pages register drawn stops.
+    world.settle(60);
+    assert_eq!(overlay_word(&world.d), Some("hud-preview"));
+    world
+}
+
+fn hud_preview_scene(world: &World) -> u32 {
+    let mut probe = String::new();
+    world.d.nav.modals.top().unwrap().entry.inst.as_ref().unwrap().screen.state().probe(&mut probe);
+    // The surface reports pages bottom-to-top; read the active preview, not its opener's scene.
+    probe.rsplit_once("scene=").expect("HUD scene in the logical state").1
+        .split(|ch: char| !ch.is_ascii_digit()).next().unwrap().parse().unwrap()
+}
+
+fn hud_preview_stops(world: &mut World) -> Vec<plx_ui::screen::Stop<u32>> {
+    let owner = world.d.nav.modals.top().unwrap().entry.id;
+    let parts = CxParts {
+        tick: tick(world.frame),
+        press: Default::default(),
+        focus: plx_machine::machine::FocusRead {
+            current: world.d.input.engine.current(InputOwner::Entry(owner)),
+            ..Default::default()
+        },
+        owner: InputOwner::Entry(owner),
+    };
+    let cx = parts.cx::<AppHost>(world.bridge.views(), world.bridge.measure());
+    let mut draw = plx_ui::screen::DrawFrame::new(&cx, plx_ui::Painter::recording());
+    let surface = world.d.nav.modals.surface_mut(owner).unwrap().entry.inst.as_mut().unwrap();
+    plx_ui::record_walk(|| plx_ui::screen::record_stops_while_recording(|| {
+        plx_gfx::gfx::without_frame_clear(|| surface.screen.draw(&mut draw));
+    }));
+    draw.into_stops()
+}
+
+#[test]
+fn hud_preview_remote_ok_commits_scenes_and_the_back_control() {
+    let mut world = hud_preview_world("hud-preview-remote");
+    world.press(Key::Right);
+    world.press(Key::Right);
+    assert_eq!(hud_preview_scene(&world), 0, "focus travel does not select a scene");
+    world.press(Key::Ok);
+    assert_eq!(hud_preview_scene(&world), 1, "OK release selects Chapters & info");
+    world.press(Key::Right);
+    world.press(Key::Ok);
+    assert_eq!(hud_preview_scene(&world), 2, "OK release selects Up Next");
+    for _ in 0..3 { world.press(Key::Left); }
+    world.press(Key::Ok);
+    assert_eq!(overlay_word(&world.d), Some("hud-detail"), "the Back control returns to the opener");
+}
+
+#[test]
+fn hud_preview_pointer_release_commits_scenes_and_the_back_control() {
+    let mut world = hud_preview_world("hud-preview-pointer");
+    for (elem, scene) in [(2, 1), (3, 2), (0, 2)] {
+        let stops = hud_preview_stops(&mut world);
+        let owner = world.d.nav.modals.top().unwrap().entry.id;
+        let matching = stops.iter().filter(|stop| stop.key.entry == owner && stop.key.elem == elem)
+            .collect::<Vec<_>>();
+        assert_eq!(matching.len(), 1, "only the settled preview contributes this control");
+        assert_eq!(matching[0].activate, plx_ui::screen::Activate::Press,
+            "the click targets the preview control, not its opening table row");
+        let rect = matching[0].rect;
+        world.d.input.hit.fill(stops);
+        world.d.input.hit.swap();
+        let before = hud_preview_scene(&world);
+        world.step(vec![click_input(rect.cx(), rect.cy(), tick(world.frame + 1))]);
+        assert!(world.d.input.arm.is_some(), "pointer down uses the shared press arm");
+        assert_eq!(hud_preview_scene(&world), before, "pointer down alone does not activate");
+        world.step(vec![release_input(tick(world.frame + 1))]);
+        world.frames(28);
+        if elem == 0 {
+            assert_eq!(overlay_word(&world.d), Some("hud-detail"), "pointer release on Back returns to the opener");
+        } else {
+            assert_eq!(hud_preview_scene(&world), scene, "pointer release selects its scene");
+        }
+    }
 }
 
 /// **Phase 10: the profile menu is a SURFACE over the page whose chip was pressed.**
@@ -822,7 +1045,7 @@ fn a_card_menus_commit_reports_one_request_carrying_the_row_it_captured() {
 /// **The Settings row hands one surface to another without ever un-freezing the host** (§16.5).
 ///
 /// The two ops are parked one frame apart — the screen's own `NavOp::Dismiss` commits on the
-/// press frame, and `LoopReq::AccountSettings` is drained after `bridge::frame` returns, so
+/// press frame, and `LoopReq::OpenSettings` is drained after `bridge::frame` returns, so
 /// `open_settings`' `Present` commits on the next one. The window between them is the risk: if
 /// the account sheet let go of the host on its press frame, the page would be re-rendered in
 /// full for one frame and re-snapshotted for the next, under a panel nobody can see, on the
@@ -841,7 +1064,7 @@ fn a_card_menus_commit_reports_one_request_carrying_the_row_it_captured() {
 /// Red first, simulated: with the screen's `Dismiss` removed from `activate`, the account
 /// sheet stays `Open` `(Frozen, Cached)` under the Settings surface and this passes — so the
 /// discriminating half is the `Closing` assertion below, which fails without it. With
-/// `LoopReq::AccountSettings` mapped to `dismiss_surfaces` + `open_settings` in the WRONG
+/// `LoopReq::OpenSettings` mapped to `dismiss_surfaces` + `open_settings` in the WRONG
 /// order (present first, then dismiss all) the fold reads `(Frozen, Cached)` throughout and
 /// the Settings surface is dismissed with the sheet — caught by the `settings_up` assertion.
 #[test]
@@ -888,7 +1111,11 @@ fn account_to_settings_never_unfreezes_the_host() {
 
     // …and the loop's drain performs the request on the next frame.
     let reqs = rig.take_reqs();
-    assert_eq!(reqs, vec![LoopReq::AccountSettings], "one request, and it is the Settings row's");
+    assert_eq!(
+        reqs,
+        vec![LoopReq::OpenSettings(plx_screens::family::SettingsPage::Root)],
+        "one request, and it is the Settings row's"
+    );
     open_settings(&mut d);
     for i in 0..12u32 {
         frame(&mut d, &mut rig, AppArg::Home, tick(20 + i), vec![]);
@@ -995,6 +1222,55 @@ fn a_seeded_menu_anchor_is_mounted_into_the_next_menu_and_only_that_one() {
     }
 }
 
+/// **The folded rows the app seeds are mounted into the next More menu, once, and into no other panel.** Like the
+/// opener's rect they ride the mounter (`Bridge::seed_player_more_folds`): a press that seeds nothing mounts the root
+/// More always had, and a Tracks menu opened with a seed pending ignores it (and leaves none for a later More).
+#[test]
+#[cfg(feature = "play-feed")] // forces the speed decoder through `plx_media::ff`
+fn seeded_folded_rows_are_mounted_into_the_next_more_menu_and_only_that_one() {
+    use plx_appkit::more_menu::{Action, FoldedRow, MoreRow};
+    use plx_appkit::player_hud::command::HudCommand;
+    use plx_screens::player::overlay::{OverlayKind, Panel};
+    use plx_ui::form::FormId;
+    let ps = plx_media::route::PlaybackSession::IDLE;
+    let meta = || plx_data::stores::metadata::MetadataStore::default();
+    let _g = plx_base::testlock::serial();
+    let mut d = Dispatcher::<AppHost>::new();
+    let mut rig = Bridge::for_test(|| 0);
+    frame(&mut d, &mut rig, AppArg::Player, tick(0), vec![]);
+    let seeded = || vec![FoldedRow { command: HudCommand::FromBeginning, label: "From Beginning" }];
+    let folded_key = MoreRow::Act(Action::Hud(HudCommand::FromBeginning)).key().0;
+    let has_row = |d: &mut Dispatcher<AppHost>| match player_overlay_mut(d).expect("a panel is up").panel() {
+        Panel::More(p) => p.keys().contains(&folded_key),
+        _ => false,
+    };
+    let at = std::cell::Cell::new(1);
+    let next = || at.replace(at.get() + 1);
+    let open = |d: &mut Dispatcher<AppHost>, rig: &mut Bridge, kind| {
+        open_player_overlay(&ps, meta().view(), d, kind);
+        frame(d, rig, AppArg::Player, tick(next()), vec![]);
+    };
+    let close = |d: &mut Dispatcher<AppHost>, rig: &mut Bridge| {
+        dismiss_player_overlays(d);
+        for _ in 0..2 {
+            frame(d, rig, AppArg::Player, tick(next()), vec![]);
+        }
+    };
+    plx_media_codecs::ffi::force_speed_decoder_for_test(true); // a host test loads no FFmpeg
+    rig.seed_player_more_folds(seeded());
+    open(&mut d, &mut rig, OverlayKind::More { page: None });
+    assert!(has_row(&mut d), "More mounts with the rows it was handed");
+    close(&mut d, &mut rig);
+    open(&mut d, &mut rig, OverlayKind::More { page: None });
+    assert!(!has_row(&mut d), "the seed is spent: the next More is the root it always was");
+    close(&mut d, &mut rig);
+    rig.seed_player_more_folds(seeded());
+    open(&mut d, &mut rig, OverlayKind::Tracks { tab: 1 });
+    close(&mut d, &mut rig);
+    open(&mut d, &mut rig, OverlayKind::More { page: None });
+    assert!(!has_row(&mut d), "a Tracks menu spent the seed");
+}
+
 /// **`ScreenArg::same_instance` compares the PLAYBACK, never the panel** (§16.9), and the two
 /// arguments are different KINDS: a panel is `AppArg::PlayerOverlay`, so it can never be
 /// mistaken for the page it stands on. Two panels of different kinds are two instances —
@@ -1014,9 +1290,9 @@ fn same_instance_reads_the_playback_and_not_the_overlay() {
         );
         assert!(panel.same_instance(&AppArg::PlayerOverlay(PlayerOverlayArg { kind })));
     }
-    assert!(!AppArg::PlayerOverlay(PlayerOverlayArg { kind: OverlayKind::Info })
+    assert!(!AppArg::PlayerOverlay(PlayerOverlayArg { kind: OverlayKind::Tracks { tab: 0 } })
         .same_instance(&AppArg::PlayerOverlay(PlayerOverlayArg {
-            kind: OverlayKind::Chapters
+            kind: OverlayKind::More { page: None }
         })));
     // The panel that carries a parameter is still ONE panel: reopening the track menu on the
     // other tab reuses the entry rather than stacking a second one, exactly as
@@ -1251,7 +1527,15 @@ fn dismiss_surfaces_now_settles_the_surface_in_the_same_call_unlike_the_ordinary
     // …and a THIRD: the first tick after `present` holds the spring at 0 for the frame that
     // renders the host into its snapshot (`PopoverMotion::hold`), so the ramp starts one later.
     frame(&mut d, &mut rig, AppArg::Home, tick(3), vec![]);
-    // Now one tick HAS run over it: the appear spring is climbing toward its open target and
+    // …and Settings opens on the route dip (`EntryMotion::Dip`, 70 ms with the surface still at
+    // appear 0 while the host dips, then 140 ms up), so the climb starts a few frames later still.
+    for i in 4..40 {
+        if d.nav.modals.top().expect("just presented").motion.appear > 0.0 {
+            break;
+        }
+        frame(&mut d, &mut rig, AppArg::Home, tick(i), vec![]);
+    }
+    // Now one tick HAS run over it: the appear curve is climbing toward its open target and
     // the phase has not yet been promoted past `Opening` (`ModalStack::tick` only promotes it
     // to `Open` once `motion.settled()`) — i.e. deliberately mid-open, nowhere near the
     // "already at the closed end" state `dismiss_surfaces_now` must reach in the SAME call.

@@ -38,25 +38,26 @@ pub const BTN_MORE: i32 = BTN_N - 1;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action { Previous, Next, Subtitles, Audio, More }
 
-/// A frame's episode-button eligibility, availability and restart glyph, sampled once.
+/// A frame's episode-button eligibility and availability, sampled once. **Previous is the previous
+/// episode of the queue and nothing else**: it is enabled exactly when the playing row has a
+/// predecessor (`queue_neighbors`), so on the first episode of a queue it is disabled. Restarting
+/// the current episode is `HudCommand::FromBeginning` (the Info tab's action, and a More-menu row
+/// in a package that folds it), never a second meaning of this button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Controls {
     pub previous: bool,
     pub next: bool,
-    pub restart: bool,
 }
 impl Controls {
-    pub const NONE: Self = Self { previous: false, next: false, restart: false };
+    pub const NONE: Self = Self { previous: false, next: false };
     pub fn now(ps: &plx_media::route::PlaybackSession) -> Self {
         if plx_media::route::cur_kind(ps) != "episode" { return Self::NONE; }
         let (previous, next) = plx_media::route::queue_neighbors(ps);
-        if !(previous || next) { return Self::NONE; }
-        let restart = plx_media::route::previous_restarts(plx_media::player::intended_pos_ns(ps));
-        Self::for_item(true, previous, next, restart)
+        Self::for_item(true, previous, next)
     }
-    pub fn for_item(episode: bool, previous: bool, next: bool, restart: bool) -> Self {
+    pub fn for_item(episode: bool, previous: bool, next: bool) -> Self {
         if !episode || !(previous || next) { return Self::NONE; }
-        Self { previous: previous || restart, next, restart }
+        Self { previous, next }
     }
     /// Whether the Previous/Next pair is on the row at all: [`Self::for_item`] only ever builds a
     /// pair with at least one of its two buttons live.
@@ -85,7 +86,7 @@ impl Controls {
     }
     pub fn icon(self, i: i32) -> plx_ui::icons::Icon {
         use plx_ui::icons::Icon;
-        match i { BTN_PREVIOUS if self.restart => Icon::Restart, BTN_PREVIOUS => Icon::Previous,
+        match i { BTN_PREVIOUS => Icon::Previous,
             BTN_NEXT => Icon::Next, BTN_AUDIO => Icon::Audio, BTN_MORE => Icon::More, _ => Icon::Cc }
     }
 }
@@ -102,9 +103,10 @@ pub enum ControlSlot {
     Discs(Controls),
     /// a marker segment is under the playhead
     Skip(crate::skip_pill::Prompt),
-    /// …and the show has another episode queued, which outranks skipping the credits. Carries the
-    /// segment for the same reason `Skip` does — so the row has a stable IDENTITY.
+    /// Final credits with a queued successor under the existing ten-second countdown.
     UpNext(plx_data::metadata::Marker),
+    /// The same two controls, driven by the viewer's five presented second automatic policy.
+    AutomaticUpNext(plx_data::metadata::Marker),
 }
 
 impl ControlSlot {
@@ -113,18 +115,23 @@ impl ControlSlot {
     pub fn items(self) -> c_int {
         match self {
             ControlSlot::Discs(_) => BTN_N,
-            // Watch Credits + Next Episode — the one stand-in with a pair
-            ControlSlot::UpNext(_) => 2,
+            // Watch Credits + Next Episode — a pair, like an Automatic skip prompt below
+            ControlSlot::UpNext(_) | ControlSlot::AutomaticUpNext(_) => 2,
+            // an Automatic skip is the same two-button prompt: Watch (cancel) beside the filled Skip
+            ControlSlot::Skip(pr) if pr.automatic => 2,
             ControlSlot::Skip(_) => 1,
         }
     }
     /// Where the focus ring parks when this row APPEARS. The discs prefer an enabled Next, then
     /// the first enabled disc. Up Next's primary is drawn on the RIGHT; the countdown's
     /// cancel rule is a steady state (`up_next::countdown_may_run`), so parking on item 0 there
-    /// would disarm the timer on the frame after it armed.
+    /// would disarm the timer on the frame after it armed. The Automatic skip prompt (Watch, then the
+    /// filled Skip) follows the same rule: **one initial focus for both timed prompts, the filled
+    /// action, with the cancel button one key to its left.**
     pub fn primary_btn(self) -> c_int {
         match self {
-            ControlSlot::UpNext(_) => crate::up_next::PRIMARY_BTN,
+            ControlSlot::UpNext(_) | ControlSlot::AutomaticUpNext(_) => crate::up_next::PRIMARY_BTN,
+            ControlSlot::Skip(pr) if pr.automatic => crate::up_next::PRIMARY_BTN,
             ControlSlot::Discs(controls) => controls.primary(),
             _ => 0,
         }
@@ -148,16 +155,41 @@ impl ControlSlot {
     /// `Discs` and back. Keyed on the segment, that round trip is not a new offer; keyed on the
     /// slot, it was — and every flicker re-raised the HUD over an intro the user was just watching.
     pub fn offer(self) -> Option<(plx_data::metadata::MarkerKind, i64)> {
+        self.marker().map(|m| (m.kind, m.start_ms))
+    }
+    /// The segment this row is offering, if any — what BACK hands the metadata store, whose
+    /// `skipped` set withdraws the offer.
+    pub fn marker(self) -> Option<plx_data::metadata::Marker> {
         match self {
             ControlSlot::Discs(_) => None,
-            ControlSlot::Skip(pr) => Some((pr.marker.kind, pr.marker.start_ms)),
-            ControlSlot::UpNext(m) => Some((m.kind, m.start_ms)),
+            ControlSlot::Skip(pr) => Some(pr.marker),
+            ControlSlot::UpNext(m) | ControlSlot::AutomaticUpNext(m) => Some(m),
+        }
+    }
+    pub fn is_up_next_pair(self) -> bool {
+        matches!(self, Self::UpNext(_) | Self::AutomaticUpNext(_))
+    }
+    /// The Automatic skip prompt: Watch (item 0, cancels) beside the filled Skip (item 1, acts now and
+    /// is what the five-second clock performs).
+    pub fn is_automatic_skip(self) -> bool {
+        matches!(self, Self::Skip(pr) if pr.automatic)
+    }
+    /// A slot whose row is a Watch button (item 0) beside a filled timed action (item 1): the Up Next
+    /// pair and the Automatic skip prompt.
+    pub fn is_timed_pair(self) -> bool {
+        self.is_up_next_pair() || self.is_automatic_skip()
+    }
+    pub fn automatic_marker(self) -> Option<plx_data::metadata::Marker> {
+        match self {
+            Self::AutomaticUpNext(marker) => Some(marker),
+            Self::Skip(prompt) if prompt.automatic => Some(prompt.marker),
+            _ => None,
         }
     }
 }
 
-/// PURE precedence: given the segment under the playhead and whether the queue has a successor,
-/// which control owns the row. Host-testable, and the ONLY place the ordering is written down.
+/// Legacy precedence: given the segment under the playhead and whether the queue has a successor,
+/// which control owns the row. `slot_for_preferences` applies the new viewer-authorized modes.
 ///
 /// Up Next outranks Skip Credits deliberately: with somewhere to go, "next episode" is the better
 /// offer, and Skip Credits stays for the last episode of a show, where there is nowhere to go.
@@ -184,29 +216,62 @@ pub fn slot_for(marker: Option<plx_data::metadata::Marker>, has_next: bool, mode
     }
 }
 
-/// Sample the live globals ONCE and resolve the row. Call this once per frame and pass the result
-/// around: `playpos_ns` is written by LG's media thread and `player::pump` runs between the input
+/// Sample the live globals ONCE and resolve the row. Call this once per frame (and again only when
+/// a request has changed the store the row is resolved from: `content_requests` after
+/// `DismissOffer`) and pass the result around: `playpos_ns` is written by LG's media thread and `player::pump` runs between the input
 /// handlers and the draw, so re-deriving per call site let a keypress dispatch to a control that
 /// the same frame then declined to draw.
 pub fn slot(ps: &plx_media::route::PlaybackSession, meta: plx_data::metadata::MetadataView<'_>) -> ControlSlot {
+    slot_with_preferences(ps, meta, crate::skip_policy::MarkerPrefsView::default())
+}
+
+pub fn slot_with_preferences(ps: &plx_media::route::PlaybackSession, meta: plx_data::metadata::MetadataView<'_>,
+    prefs: crate::skip_policy::MarkerPrefsView) -> ControlSlot {
     let has_next = plx_media::route::up_next(ps).is_some();
     let mode = plx_media::route::next_episode_mode();
     // The data layer does not read the player: the playhead is sampled here, once, and handed in.
     let head = plx_data::metadata::Playhead {
         playing: plx_media::player::is_playing(ps),
-        pos_ns: plx_media::player::playpos_ns(),
-        dur_ns: plx_media::player::duration_ns(),
+        pos_ns: plx_media::player::observed_position_ns(ps).unwrap_or(0),
+        dur_ns: plx_media::player::observed_duration_ns(ps).unwrap_or(0),
     };
     // Server marker first; the synthesized tail only exists where credits DETECTION does not
     // (a Plex Pass server feature) — see `metadata::synthesized_tail_marker` — and only to feed
     // the Up Next countdown, so it is not even computed in the other modes.
-    let m = meta.active_marker(head).or_else(|| {
+    let real = meta.active_marker(head);
+    let m = real.or_else(|| {
         (mode == plx_media::route::NextEpisodeMode::Countdown)
             .then(|| meta.synthesized_tail_marker(head, has_next))
             .flatten()
     });
-    let slot = slot_for(m, has_next, mode);
+    let slot = slot_for_preferences(m, real.is_some(), has_next, mode, prefs);
     if slot.is_discs() { ControlSlot::Discs(Controls::now(ps)) } else { slot }
+}
+
+/// New modes apply only to genuine server markers and a fresh matching viewer grant.
+pub fn slot_for_preferences(marker: Option<plx_data::metadata::Marker>, real: bool, has_next: bool,
+    next: plx_media::route::NextEpisodeMode, prefs: crate::skip_policy::MarkerPrefsView) -> ControlSlot {
+    use plx_plex::plex::session::MarkerSkipMode;
+    if let Some(m) = marker.filter(|_| real) {
+        match prefs.mode(m.kind) {
+            MarkerSkipMode::Automatic => {
+                if matches!(slot_for(Some(m), has_next, next), ControlSlot::UpNext(_)) {
+                    return ControlSlot::AutomaticUpNext(m);
+                }
+                let mut prompt = crate::skip_pill::prompt_for(m);
+                prompt.automatic = true;
+                return ControlSlot::Skip(prompt);
+            }
+            MarkerSkipMode::Disabled => {
+                if has_next && m.kind == plx_data::metadata::MarkerKind::Credits && m.final_seg {
+                    return slot_for(Some(m), has_next, next);
+                }
+                return ControlSlot::Discs(Controls::NONE);
+            }
+            MarkerSkipMode::Manual => {}
+        }
+    }
+    slot_for(marker, has_next, next)
 }
 
 /// PURE edge: has a stand-in just vanished OUT FROM UNDER the focus ring, so the ring has to go
@@ -331,7 +396,7 @@ pub fn busy(ps: &plx_media::route::PlaybackSession) -> Busy {
     if plx_base::devtrig::flag("failtest") {
         return Busy::Readout(StatusKind::Failed, plx_media::player::error_caption(ps));
     }
-    busy_surface(ps, plx_media::player::state(ps), plx_media::player::seen_frame())
+    busy_surface(ps, plx_media::player::state(ps), plx_media::player::reported_frame(ps).unwrap_or(false))
 }
 
 // ---- the transport STATE READ-OUT (the glyph slot just past the elapsed clock) ---------------
@@ -356,46 +421,44 @@ pub enum TransportMark {
     None,
     /// paused
     Pause,
-    /// the playhead is travelling BACKWARDS (scrub, hop or seek burst)
+    /// a LIVE scrub is travelling BACKWARDS (the target is still moving; nothing is committed)
     Rewind,
-    /// the playhead is travelling FORWARDS
+    /// a LIVE scrub is travelling FORWARDS
     FastForward,
     /// resumed within the last [`PLAY_MARK_MS`]
     Play,
-    /// the inline [`Spinner`] — the pipeline is being waited on with NO travel to show
+    /// the inline [`Spinner`] — the pipeline is being waited on: a seek the viewer committed until it lands, or a
+    /// re-buffer
     Working,
 }
 
 /// PURE: which mark the state read-out wears, given the transport's live state.
 ///
-/// * `paused` — `player::TX.paused`.
+/// * `paused` — `plx_play_feed::shared::FEED_TX.paused`.
 /// * `busy` — the frame's single resolve ([`busy_surface`]); only [`Busy::Transport`] reaches here,
 ///   the other two being the centred read-out's business.
 /// * `scrubbing` — `player::TX.scrub_ns >= 0`, i.e. a LIVE preview the user is dragging. It is its
 ///   own argument because a preview is not busy: the pipeline is still playing the old position
 ///   happily while the playhead is dragged around, so `busy` alone cannot see it.
-/// * `travel_ns` / `pos_ns` — the DISPLAYED playhead against the PUBLISHED one. Their difference is
-///   the direction, and it is deliberately derived from position rather than from the keycode that
-///   caused it: one expression then covers a LEFT/RIGHT scrub, a chapter or marker hop and a
-///   rapid-seek burst, none of which agree about which key (if any) was pressed.
+/// * `travel_ns` / `pos_ns` — the DISPLAYED playhead against the PUBLISHED one. For a live scrub their
+///   difference is the direction, deliberately derived from position rather than from the keycode that
+///   caused it. Outside a live scrub they say nothing: after a commit the published playhead is no longer
+///   where the viewer left (a reload publishes none and the model reads 0, a landing snaps to a keyframe
+///   before the target), so a direction read from them there was wrong (`>>` for a seek BACKWARD).
 /// * `since_play_ms` — ms since the last paused→playing edge, `None` if this session has never been
 ///   resumed. See [`note_transport`], which is where that clock is sampled (NOT here, and not in
 ///   the draw).
 ///
-/// **Precedence: travel, then the pipeline, then paused, then the resume mark.** Travel outranks
-/// `paused` because a paused scrub is still a scrub — that is also the order the slot has always
-/// had, when its two states were spinner-over-pause.
+/// **Precedence: a live scrub's direction, then the pipeline, then paused, then the resume mark.** A live
+/// scrub outranks `paused` because a paused scrub is still a scrub.
 ///
-/// **What happened to the spinner** (the slot's only occupant during a seek until now): it stays,
-/// narrowed to what it actually means. `Busy::Transport` is *the pipeline is being waited on with a
-/// picture already up*, which is *`Seeking`* — the seek the user asked for — but also *`Buffering`*,
-/// a re-buffer nobody asked for. Those are two facts and `player_hud`'s own rule at [`Busy`] is that
-/// two indicators for one fact read as two facts; the inverse is just as true, so one indicator for
-/// two facts reads as one. The direction glyph therefore takes the slot whenever there IS a
-/// direction to show (it says everything the spinner said, plus which way), and the spinner keeps
-/// every busy frame that has none — a mid-play re-buffer, and the prime→first-frame tail of a seek
-/// after the published position has already caught up with the target. Drawing both was never an
-/// option: it is one slot, and they would overlap.
+/// **A direction glyph belongs to a live scrub only; a committed seek reads the spinner.** While the viewer
+/// is still moving the target (`scrubbing`) the slot says which way (`<<` / `>>`). The moment the seek is
+/// committed the target stops moving and the pipeline takes over: `Busy::Transport` reads
+/// [`TransportMark::Working`] for the whole of the seek (reload window and keyframe landing included) whichever way it
+/// goes, and the first frame after it lands falls to the ordinary state mark (the resume mark for two seconds,
+/// the pause mark while paused, nothing while playing), never a leftover direction. `Busy::Transport` is
+/// also a re-buffer nobody asked for, which is the same spinner.
 pub fn transport_mark(
     paused: bool,
     busy: Busy,
@@ -405,12 +468,14 @@ pub fn transport_mark(
     since_play_ms: Option<u32>,
 ) -> TransportMark {
     let seeking = busy == Busy::Transport;
-    if scrubbing || seeking {
+    // Only a LIVE scrub has a direction to show. A seek the viewer has committed is in flight, not
+    // travelling: it reads the spinner until it lands, whichever way it goes.
+    if scrubbing {
         match travel_ns.cmp(&pos_ns) {
             core::cmp::Ordering::Greater => return TransportMark::FastForward,
             core::cmp::Ordering::Less => return TransportMark::Rewind,
-            // no direction to show: the seek's target and the published position agree, which is
-            // the tail of a landed seek and the whole of a re-buffer. Fall through to the spinner.
+            // the scrub sits on the playhead: no direction, so the pipeline's state (or the rest of
+            // the ladder) answers.
             //
             // NB the comparison is against the PLAYHEAD, so it reports NET travel rather than the
             // instantaneous drag: dragging back from +100s to +50s while still ahead of the
@@ -431,7 +496,6 @@ pub fn transport_mark(
         _ => TransportMark::None,
     }
 }
-
 
 // ---- the failure read-out -------------------------------------------------------------------
 //
@@ -597,10 +661,22 @@ pub const ELEM_SCRUB: u32 = 0;
 /// can grow without meeting one of them. `hud.nav.btn` holds the ordinal; [`control_elem`] and
 /// [`row_index`] are the two directions of the mapping.
 pub const ELEM_CONTROL_BASE: u32 = 0x1_0000;
-/// The first element of the chapter strip's own range, at the top of `u32` (the strip's cards
-/// are addressed `ELEM_CHAPTER_BASE + index`, a later change of this plan). Reserved here so the
-/// open-ended control range ends before it and the two can never collide.
-pub const ELEM_CHAPTER_BASE: u32 = 0xFFFF_0000;
+/// The first element of the chapter strip's own range: the strip's cards are addressed
+/// `ELEM_CHAPTER_BASE + index` (`strip::Cards`), so the Shelf's `neighbour`, `seat` and `place` all speak this
+/// range. The open-ended control range ends before it and the two can never collide.
+///
+/// It sits above `NAMESPACE_FLOOR` (a key there is no widget's index) and BELOW `dispatch::STRIP_BASE`, where the
+/// container's tab strip lives: the dispatcher routes every key at or above that to the strip's members
+/// (`PageWithStrip::group_of`), so a chapter card up there would belong to no group and the engine could not move
+/// off it.
+pub const ELEM_CHAPTER_BASE: u32 = 0xF000_0000;
+// A build error here means the base left the band above: between the widget-index floor and the container strip's.
+const _: () = assert!(ELEM_CHAPTER_BASE >= plx_ui::geom::NAMESPACE_FLOOR && ELEM_CHAPTER_BASE < plx_ui::dispatch::STRIP_BASE);
+/// `+ 0..` an open section's own buttons (`actions`: the Info card's two), in the order the state places them.
+/// The range is open-ended up to [`ELEM_SECTION_END`], below the control range and the repair card.
+pub const ELEM_SECTION_BASE: u32 = 100;
+/// One past the last element a section's buttons can take.
+pub const ELEM_SECTION_END: u32 = 0x1000;
 /// `+ 0..=1` — Info, then Chapters when the item has any.
 pub const ELEM_TAB_BASE: u32 = 20;
 /// The element of the control with this ordinal.
