@@ -2589,23 +2589,28 @@ mod tests {
         }
     }
 
+    /// FORK (RichiL10): upstream 0.10 drops DTS here (its only listed decoder, `avdec_dca`, is at 0).
+    /// The fork keeps it: a conf of software decoders alone is the LG B4's own shape (webOS 10.3.1,
+    /// no `*_audiodec` line at all), and that set plays DTS (#1096). Only the codec's own hardware
+    /// element listed off is evidence.
     #[test]
     fn a_conf_with_only_software_audio_decoders_keeps_the_baseline() {
         let mut c = native_set();
+        let before = c.clone();
         let (dropped, _) = apply_gst_decoders(&mut c, GST_SOFTWARE_ONLY);
-        assert_eq!(dropped, ["dts"]);
-        assert_eq!(c.audio, "aac,ac3,eac3,opus,flac,alac,pcm");
-        assert!(!c.forced_admits_dts());
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(c, before);
+        assert!(c.audio_has("dts") && c.forced_admits_dts());
     }
 
     /// Only the opus hardware element (`opus_audiodec`, which no conf read lists) can drop Opus; a
-    /// software `opusdec=0` alone cannot.
+    /// software `opusdec=0` alone cannot. (FORK (RichiL10): an unlisted HARDWARE line puts the codec in
+    /// `unlisted`, whatever software lines say.)
     #[test]
     fn a_ranked_off_software_opus_decoder_alone_does_not_drop_opus() {
         let mut c = native_set();
-        let (dropped, unlisted) = apply_gst_decoders(&mut c, "[sw_decoder]\nopusdec=0\n");
+        let (dropped, _) = apply_gst_decoders(&mut c, "[sw_decoder]\nopusdec=0\n");
         assert!(dropped.is_empty() && c.audio_has("opus"), "{dropped:?}");
-        assert!(!unlisted.contains(&"opus"), "the software element is listed");
         let mut c = native_set();
         let (dropped, _) = apply_gst_decoders(&mut c, "[rank]\nopus_audiodec=0\n[sw_decoder]\nopusdec=0\n");
         assert_eq!(dropped, ["opus"], "the hardware element listed off is evidence");
